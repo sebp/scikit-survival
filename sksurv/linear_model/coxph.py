@@ -34,6 +34,42 @@ from ..util import _argsort_descending, check_array_survival
 __all__ = ["CoxPHSurvivalAnalysis"]
 
 
+def _group_boundaries(time, event):
+    """Return sample-group boundaries for descending-time sorted data.
+
+    Parameters
+    ----------
+    time : ndarray, shape=(n_samples,)
+        Event/censoring times, sorted in descending order.
+
+    event : ndarray, shape=(n_samples,)
+        Boolean event indicator, sorted with `time`.
+
+    Returns
+    -------
+    group_starts : ndarray, shape=(n_groups,)
+        Index of the first sample of each unique-time group.
+
+    group_sizes : ndarray, shape=(n_groups,)
+        Number of samples per group.
+
+    group_ends : ndarray, shape=(n_groups,)
+        Index of the last sample of each group.
+
+    events_per_group : ndarray, shape=(n_groups,)
+        Number of events per group.
+    """
+    n_samples = time.shape[0]
+    starts_new_group = np.empty(n_samples, dtype=bool)
+    starts_new_group[0] = True
+    starts_new_group[1:] = time[1:] != time[:-1]
+    group_starts = np.flatnonzero(starts_new_group)
+    group_sizes = np.diff(np.r_[group_starts, n_samples])
+    group_ends = group_starts + group_sizes - 1
+    events_per_group = np.add.reduceat(event.astype(np.float64), group_starts)
+    return group_starts, group_sizes, group_ends, events_per_group
+
+
 class BreslowEstimator:
     """
     Breslow's non-parametric estimator for the cumulative baseline hazard.
@@ -193,61 +229,55 @@ class _CoxPHOptimizer:
         time = self.time
         event = self.event
         n_samples = self.x.shape[0]
-        xw = np.dot(self.x, w)
+        linear_predictor = np.dot(self.x, w)
 
         if self._is_breslow:
-            loss = self._nll_breslow(time, event, xw)
+            loss = self._nll_breslow(time, event, linear_predictor)
         else:
-            loss = self._nll_efron(time, event, xw)
+            loss = self._nll_efron(time, event, linear_predictor)
 
         # add regularization term to log-likelihood
         return loss + np.sum(self.alpha * np.square(w)) / (2.0 * n_samples)
 
-    def _nll_breslow(self, time, event, xw):
+    def _nll_breslow(self, time, event, linear_predictor):
         n_samples = time.shape[0]
 
-        is_change = np.empty(n_samples, dtype=bool)
-        is_change[0] = True
-        is_change[1:] = time[1:] != time[:-1]
-        starts_idx = np.flatnonzero(is_change)
-        sizes = np.diff(np.r_[starts_idx, n_samples])
-        last_idx = starts_idx + sizes - 1  # defines risk set at each unique time
+        _, _, group_ends, events_per_group = _group_boundaries(time, event)
 
-        n_events = np.add.reduceat(event.astype(np.float64), starts_idx)
+        risk_set_sum = np.cumsum(np.exp(linear_predictor))[group_ends]
 
-        risk_set = np.cumsum(np.exp(xw))[last_idx]
-
-        event_groups = n_events > 0
-        loss = np.sum(n_events[event_groups] * np.log(risk_set[event_groups])) / n_samples
-        loss -= np.sum(xw[event]) / n_samples
+        groups_with_events = events_per_group > 0
+        loss = np.sum(events_per_group[groups_with_events] * np.log(risk_set_sum[groups_with_events])) / n_samples
+        loss -= np.sum(linear_predictor[event]) / n_samples
 
         return loss
 
-    def _nll_efron(self, time, event, xw):
+    def _nll_efron(self, time, event, linear_predictor):
         n_samples = time.shape[0]
 
-        loss = 0
-        risk_set = 0
-        k = 0
-        while k < n_samples:
-            ti = time[k]
-            numerator = 0
-            n_events = 0
-            risk_set2 = 0
-            while k < n_samples and ti == time[k]:
-                if event[k]:
-                    numerator += xw[k]
-                    risk_set2 += np.exp(xw[k])
-                    n_events += 1
-                else:
-                    risk_set += np.exp(xw[k])
-                k += 1
+        # global rescaling keeps exp(linear_predictor) finite; it cancels exactly below
+        max_linear_predictor = linear_predictor.max()
+        risk_scores = np.exp(linear_predictor - max_linear_predictor)
 
-            if n_events > 0:
-                numerator /= n_events
-                for _ in range(n_events):
-                    risk_set += risk_set2 / n_events
-                    loss -= (numerator - np.log(risk_set)) / n_samples
+        group_starts, _, group_ends, events_per_group = _group_boundaries(time, event)
+        groups_with_events = events_per_group > 0
+        tie_counts = events_per_group[groups_with_events].astype(np.intp)
+        event_group_starts = np.cumsum(tie_counts) - tie_counts
+        n_total_events = tie_counts.sum()
+
+        risk_set_sum = np.cumsum(risk_scores)[group_ends]
+        event_risk_sum = np.add.reduceat(risk_scores * event, group_starts)
+
+        tie_index = np.arange(n_total_events) - np.repeat(event_group_starts, tie_counts)
+        tie_fraction = tie_index.astype(float) / np.repeat(tie_counts, tie_counts)
+        efron_denominator = np.repeat(risk_set_sum[groups_with_events], tie_counts) - tie_fraction * np.repeat(
+            event_risk_sum[groups_with_events], tie_counts
+        )
+
+        # max_linear_predictor cancels because both sums run over `n_total_events` event terms
+        loss = (
+            np.log(efron_denominator).sum() - (linear_predictor[event].sum() - n_total_events * max_linear_predictor)
+        ) / n_samples
         return loss
 
     def update(self, w, offset=0):
@@ -257,12 +287,12 @@ class _CoxPHOptimizer:
         time = self.time
         event = self.event
         x = self.x
-        exp_xw = np.exp(offset + np.dot(x, w))
+        linear_predictor = offset + np.dot(x, w)
 
         if self._is_breslow:
-            gradient, hessian = self._update_breslow(x, time, event, exp_xw)
+            gradient, hessian = self._update_breslow(x, time, event, np.exp(linear_predictor))
         else:
-            gradient, hessian = self._update_efron(x, time, event, exp_xw)
+            gradient, hessian = self._update_efron(x, time, event, linear_predictor)
 
         if not self.no_alpha:
             inv_n_samples = 1.0 / x.shape[0]
@@ -272,96 +302,98 @@ class _CoxPHOptimizer:
         self.gradient = gradient
         self.hessian = hessian
 
-    def _update_breslow(self, x, time, event, exp_xw):
+    def _update_breslow(self, x, time, event, risk_scores):
         n_samples = x.shape[0]
         inv_n_samples = 1.0 / n_samples
 
-        is_change = np.empty(n_samples, dtype=bool)
-        is_change[0] = True
-        is_change[1:] = time[1:] != time[:-1]
-        starts_idx = np.flatnonzero(is_change)
-        sizes = np.diff(np.r_[starts_idx, n_samples])
-        last_idx = starts_idx + sizes - 1  # defines risk set at each unique time
+        group_starts, group_sizes, group_ends, events_per_group = _group_boundaries(time, event)
 
-        n_events = np.add.reduceat(event.astype(np.float64), starts_idx)
-
-        risk_set = np.cumsum(exp_xw)[last_idx]
-        risk_set_x = np.cumsum(exp_xw[:, np.newaxis] * x, axis=0)[last_idx]
+        risk_set_sum = np.cumsum(risk_scores)[group_ends]
+        risk_set_x_sum = np.cumsum(risk_scores[:, np.newaxis] * x, axis=0)[group_ends]
 
         # swap order of sums such that each subject j collects a weight
-        # c_j = Σ_{i : t_i ≤ t_j} n_events_i / [Σ_{k : t_k ≥ t_i} exp(x_k * w)]
-        event_groups = n_events > 0
-        q = np.zeros_like(risk_set)
-        q[event_groups] = n_events[event_groups] / risk_set[event_groups]
-        c_group = np.cumsum(q[::-1])[::-1]  # cumulative sum ordered by ascending time
-        c = np.repeat(c_group, sizes)  # expand to match number of samples
-        # rows with c == 0 enter no event's risk set; exp(x * w) may be inf there - multiply only where c != 0
-        wgt = np.zeros_like(c)
-        wgt = np.multiply(exp_xw, c, out=wgt, where=c != 0.0)
+        # cumulative_weight_j = Σ_{i : t_i ≤ t_j} events_per_group_i / [Σ_{k : t_k ≥ t_i} exp(x_k * w)]
+        groups_with_events = events_per_group > 0
+        event_to_risk_ratio = np.zeros_like(risk_set_sum)
+        event_to_risk_ratio[groups_with_events] = (
+            events_per_group[groups_with_events] / risk_set_sum[groups_with_events]
+        )
+        # cumulative sum ordered by ascending time
+        cumulative_weight_by_group = np.cumsum(event_to_risk_ratio[::-1])[::-1]
+        # expand to match number of samples
+        cumulative_weight = np.repeat(cumulative_weight_by_group, group_sizes)
+        # rows with cumulative_weight == 0 enter no event's risk set; exp(x * w) may be inf there
+        # - multiply only where cumulative_weight != 0
+        weighted_risk_scores = np.zeros_like(cumulative_weight)
+        weighted_risk_scores = np.multiply(
+            risk_scores, cumulative_weight, out=weighted_risk_scores, where=cumulative_weight != 0.0
+        )
 
-        gradient = (x.T @ wgt - x[event].sum(axis=0)) * inv_n_samples
+        gradient = (x.T @ weighted_risk_scores - x[event].sum(axis=0)) * inv_n_samples
 
-        hessian = (x * wgt[:, np.newaxis]).T @ x
-        z = risk_set_x[event_groups] / risk_set[event_groups, np.newaxis]
-        z *= np.sqrt(n_events[event_groups])[:, np.newaxis]
-        hessian = (hessian - z.T @ z) * inv_n_samples
+        hessian = (x * weighted_risk_scores[:, np.newaxis]).T @ x
+        risk_set_mean_x = risk_set_x_sum[groups_with_events] / risk_set_sum[groups_with_events, np.newaxis]
+        risk_set_mean_x *= np.sqrt(events_per_group[groups_with_events])[:, np.newaxis]
+        hessian = (hessian - risk_set_mean_x.T @ risk_set_mean_x) * inv_n_samples
 
         return gradient, hessian
 
-    def _update_efron(self, x, time, event, exp_xw):
-        n_samples, n_features = x.shape
-
-        gradient = np.zeros((1, n_features), dtype=exp_xw.dtype)
-        hessian = np.zeros((n_features, n_features), dtype=exp_xw.dtype)
-
+    def _update_efron(self, x, time, event, linear_predictor):
+        n_samples = x.shape[0]
         inv_n_samples = 1.0 / n_samples
-        risk_set = 0
-        risk_set_x = np.zeros((1, n_features), dtype=exp_xw.dtype)
-        risk_set_xx = np.zeros((n_features, n_features), dtype=exp_xw.dtype)
-        k = 0
-        # iterate time in descending order
-        while k < n_samples:
-            ti = time[k]
-            n_events = 0
-            numerator = 0
-            risk_set2 = 0
-            risk_set_x2 = np.zeros_like(risk_set_x)
-            risk_set_xx2 = np.zeros_like(risk_set_xx)
-            while k < n_samples and ti == time[k]:
-                # preserve 2D shape of row vector
-                xk = x[k : k + 1]
 
-                # outer product
-                xx = np.dot(xk.T, xk)
+        # global rescaling keeps exp(linear_predictor) finite; it cancels exactly below
+        max_linear_predictor = linear_predictor.max()
+        risk_scores = np.exp(linear_predictor - max_linear_predictor)
 
-                if event[k]:
-                    numerator += xk
-                    risk_set2 += exp_xw[k]
-                    risk_set_x2 += exp_xw[k] * xk
-                    risk_set_xx2 += exp_xw[k] * xx
-                    n_events += 1
-                else:
-                    risk_set += exp_xw[k]
-                    risk_set_x += exp_xw[k] * xk
-                    risk_set_xx += exp_xw[k] * xx
-                k += 1
+        group_starts, group_sizes, group_ends, events_per_group = _group_boundaries(time, event)
+        groups_with_events = events_per_group > 0
+        tie_counts = events_per_group[groups_with_events].astype(np.intp)
+        event_group_starts = np.cumsum(tie_counts) - tie_counts
+        n_total_events = tie_counts.sum()
 
-            if n_events > 0:
-                numerator /= n_events
-                for _ in range(n_events):
-                    risk_set += risk_set2 / n_events
-                    risk_set_x += risk_set_x2 / n_events
-                    risk_set_xx += risk_set_xx2 / n_events
+        risk_set_sum = np.cumsum(risk_scores)[group_ends]
+        risk_set_x_sum = np.cumsum(risk_scores[:, np.newaxis] * x, axis=0)[group_ends]
+        event_risk_sum = np.add.reduceat(risk_scores * event, group_starts)
+        event_risk_x_sum = np.add.reduceat(risk_scores[:, np.newaxis] * x * event[:, np.newaxis], group_starts, axis=0)
 
-                    z = risk_set_x / risk_set
-                    gradient -= (numerator - z) * inv_n_samples
+        tie_index = np.arange(n_total_events) - np.repeat(event_group_starts, tie_counts)
+        tie_fraction = tie_index.astype(float) / np.repeat(tie_counts, tie_counts)
+        efron_denominator = np.repeat(risk_set_sum[groups_with_events], tie_counts) - tie_fraction * np.repeat(
+            event_risk_sum[groups_with_events], tie_counts
+        )
 
-                    a = risk_set_xx / risk_set
-                    # outer product
-                    b = np.dot(z.T, z)
-                    hessian += (a - b) * inv_n_samples
+        sum_inverse_denominator = np.add.reduceat(1.0 / efron_denominator, event_group_starts)
+        sum_fraction_over_denominator = np.add.reduceat(tie_fraction / efron_denominator, event_group_starts)
 
-        return gradient.ravel(), hessian
+        event_covariates = x[event]
+        z_group_sum = (
+            sum_inverse_denominator[:, np.newaxis] * risk_set_x_sum[groups_with_events]
+            - sum_fraction_over_denominator[:, np.newaxis] * event_risk_x_sum[groups_with_events]
+        )
+        gradient = (z_group_sum.sum(axis=0) - event_covariates.sum(axis=0)) * inv_n_samples
+
+        efron_z = np.repeat(risk_set_x_sum[groups_with_events], tie_counts, axis=0)
+        efron_z -= tie_fraction[:, np.newaxis] * np.repeat(event_risk_x_sum[groups_with_events], tie_counts, axis=0)
+        efron_z /= efron_denominator[:, np.newaxis]
+        z_outer_sum = efron_z.T @ efron_z
+
+        # sum_t sum_inverse_denominator_t * S_xx_t via the same weight-distribution trick as Breslow
+        inverse_denominator_by_group = np.zeros_like(risk_set_sum)
+        inverse_denominator_by_group[groups_with_events] = sum_inverse_denominator
+        cumulative_inverse_denominator_by_group = np.cumsum(inverse_denominator_by_group[::-1])[::-1]
+        inverse_denominator_weight = np.repeat(cumulative_inverse_denominator_by_group, group_sizes)
+        hessian_risk_set_term = (x * (risk_scores * inverse_denominator_weight)[:, np.newaxis]).T @ x
+
+        # sum_t sum_fraction_over_denominator_t * D_xx_t over tied events only
+        fraction_weight_by_event = np.repeat(sum_fraction_over_denominator, tie_counts)
+        hessian_event_term = (
+            event_covariates * (risk_scores[event] * fraction_weight_by_event)[:, np.newaxis]
+        ).T @ event_covariates
+
+        hessian = (hessian_risk_set_term - hessian_event_term - z_outer_sum) * inv_n_samples
+
+        return gradient, hessian
 
 
 class _VerboseReporter:

@@ -691,6 +691,30 @@ class TestCoxPH:
         assert pytest.approx(658.7477, 1e-4) == rossi.x.shape[0] * actual_loss
 
     @staticmethod
+    def test_efron_overflow_rescaling():
+        # x @ coefficients_large == 800 would overflow np.exp; global rescaling must be exact
+        time = np.array([1.0, 1.0, 2.0, 2.0])
+        event = np.array([True, True, True, True])
+        x = np.ones((4, 2))
+        coefficients_large = np.array([400.0, 400.0])
+        coefficients_zero = np.zeros(2)
+
+        optimizer_large = _CoxPHOptimizer(x, event, time, alpha=np.zeros(2), ties="efron")
+        optimizer_zero = _CoxPHOptimizer(x, event, time, alpha=np.zeros(2), ties="efron")
+
+        assert np.isfinite(optimizer_large.nlog_likelihood(coefficients_large))
+        optimizer_large.update(coefficients_large)
+        optimizer_zero.update(coefficients_zero)
+
+        assert np.all(np.isfinite(optimizer_large.gradient))
+        assert np.all(np.isfinite(optimizer_large.hessian))
+        assert optimizer_large.nlog_likelihood(coefficients_large) == pytest.approx(
+            optimizer_zero.nlog_likelihood(coefficients_zero)
+        )
+        assert_array_almost_equal(optimizer_large.gradient, optimizer_zero.gradient)
+        assert_array_almost_equal(optimizer_large.hessian, optimizer_zero.hessian)
+
+    @staticmethod
     @pytest.mark.parametrize("ties", ["breslow", "efron"])
     def test_gradient(rossi, ties):
         cph = _CoxPHOptimizer(
