@@ -26,7 +26,7 @@ repos:
     -   id: rst-directive-colons
     -   id: rst-inline-touching-normal
 -   repo: https://github.com/python-jsonschema/check-jsonschema
-    rev: 0494aa7fa1314e98913a41227d8f0a515b2c1049  # 0.38.2
+    rev: a76b92851fc9eede9f9bc4073eb55202f34eb0df  # 0.39.0
     hooks:
     -   id: check-dependabot
     -   id: check-github-workflows
@@ -43,6 +43,6 @@ repos:
     hooks:
     -   id: black-jupyter
 -   repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: f368fb366ff7f2f808dd324b83a6d32267799e19  # v0.17.2
+    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10  # v0.17.6
     hooks:
     -   id: ruff-check
