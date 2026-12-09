@@ -14,6 +14,8 @@
 Metrics to evaluate survival models.
 """
 
+import numbers
+
 import numpy as np
 from sklearn.base import BaseEstimator
 from sklearn.utils.metaestimators import available_if
@@ -33,6 +35,12 @@ __all__ = [
     "cumulative_dynamic_auc",
     "integrated_brier_score",
 ]
+
+
+def _check_tied_tol(tied_tol):
+    if isinstance(tied_tol, bool) or not isinstance(tied_tol, numbers.Real) or not np.isfinite(tied_tol) or tied_tol < 0:
+        raise ValueError(f"tied_tol must be a non-negative finite float, but was {tied_tol!r}")
+    return tied_tol
 
 
 def _check_estimate_1d(estimate, test_time):
@@ -224,6 +232,7 @@ def concordance_index_censored(event_indicator, event_time, estimate, tied_tol=1
            "Multivariable prognostic models: issues in developing models, evaluating assumptions and adequacy, and
            measuring and reducing errors". Statistics in Medicine, 15(4), 361–87.
     """
+    _check_tied_tol(tied_tol)
     event_indicator, event_time, estimate = _check_inputs(event_indicator, event_time, estimate)
 
     w = np.ones_like(estimate)
@@ -321,6 +330,7 @@ def concordance_index_ipcw(survival_train, survival_test, estimate, tau=None, ti
            data".
            Statistics in Medicine, 30(10), 1105–1117.
     """
+    _check_tied_tol(tied_tol)
     test_event, test_time = check_y_survival(survival_test)
 
     if tau is not None:
@@ -475,6 +485,7 @@ def cumulative_dynamic_auc(survival_train, survival_test, estimate, times, tied_
            "Summary measure of discrimination in survival models based on cumulative/dynamic time-dependent ROC curves".
            Statistical Methods in Medical Research, 25(5), 2088–2102.
     """
+    _check_tied_tol(tied_tol)
     test_event, test_time = check_y_survival(survival_test)
     estimate, times = _check_estimate_2d(estimate, test_time, times, estimator="cumulative_dynamic_auc")
 

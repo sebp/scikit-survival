@@ -1373,3 +1373,18 @@ def test_as_cumulative_dynamic_auc_scorer_raises_on_duplicate_times(y, estimate,
     estimator = CoxPHSurvivalAnalysis()
     with pytest.raises(ValueError, match="times contains one or more duplicates"):
         as_cumulative_dynamic_auc_scorer(estimator, times)
+
+
+@pytest.mark.parametrize("tied_tol", [-1.0, np.nan, np.inf])
+def test_metrics_reject_invalid_tied_tol(tied_tol):
+    event = np.array([True, True, False, True])
+    time = np.array([1.0, 2.0, 3.0, 4.0])
+    estimate = np.array([0.5, 0.5, 0.5, 0.5])
+    y = Surv.from_arrays(event, time)
+
+    with pytest.raises(ValueError, match="tied_tol must be a non-negative finite float"):
+        concordance_index_censored(event, time, estimate, tied_tol=tied_tol)
+    with pytest.raises(ValueError, match="tied_tol must be a non-negative finite float"):
+        concordance_index_ipcw(y, y, estimate, tied_tol=tied_tol)
+    with pytest.raises(ValueError, match="tied_tol must be a non-negative finite float"):
+        cumulative_dynamic_auc(y, y, estimate, np.array([2.0, 3.0]), tied_tol=tied_tol)
