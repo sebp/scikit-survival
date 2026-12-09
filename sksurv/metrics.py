@@ -38,7 +38,12 @@ __all__ = [
 
 
 def _check_tied_tol(tied_tol):
-    if isinstance(tied_tol, bool) or not isinstance(tied_tol, numbers.Real) or not np.isfinite(tied_tol) or tied_tol < 0:
+    if (
+        isinstance(tied_tol, bool)
+        or not isinstance(tied_tol, numbers.Real)
+        or not np.isfinite(tied_tol)
+        or tied_tol < 0
+    ):
         raise ValueError(f"tied_tol must be a non-negative finite float, but was {tied_tol!r}")
     return tied_tol
 
