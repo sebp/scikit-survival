@@ -101,7 +101,7 @@ Examples include:
 * Prompt an AI with a link to a code review: "Address this feedback."
 * Prompting AI with the entire codebase to "find all bugs and fix them"
 * Submitting an AI-generated implementation of an algorithm you don't understand
-* Having AI interact with other contributors on your behalf (e.g., in discussions, comments)
+* Having AI interact with other contributors on your behalf (e.g., in discussions, comments) by copying and pasting AI-written replies.
 
 These are uses where outputs from AI tools are the sole basis for a contribution
 and no human judgment was involved.
