@@ -106,7 +106,7 @@ Prepare a pull request using `doc/contributing.rst`, `doc/ai_policy.rst`, and
 The following list are **MANDATORY requirements** for AI-assisted work:
 
 - Disclose AI use in the "AI Disclosure" section.
-- Include the `Co-Authored-By` attribution in the commit footer. Agents should use their own identity, e.g. `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`.
+- Include the `Co-Authored-By` attribution in the commit footer. It must specifically refer to the agent's own identity: name of the tool, the model and version, and any reasoning-effort or thinking setting, e.g. `Co-Authored-By: Claude Sonnet 5.5 (xhigh) <noreply@anthropic.com>`.
 - State the test commands run and their results.
 - Do not submit AI-generated changes you have not personally understood and tested.
 
