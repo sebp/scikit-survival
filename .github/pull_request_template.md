@@ -14,18 +14,23 @@ https://scikit-survival.readthedocs.io/en/latest/contributing.html#making-change
 - [ ] code is well formatted
 - [ ] documentation renders correctly
 
-#### What does this implement/fix? Explain your changes
-
-
 #### AI Disclosure
-<!-- If AI was used in the preparation of this pull request, please disclose
-the tool(s) used, how they were used, and specify what code or text is AI generated.
-If no AI tools were used, please write "No AI tools used" in this section.
-Read our guidelines on using AI tools at
+<!-- If AI was used in the preparation of this pull request, read our
+guidelines on using AI tools at
 https://scikit-survival.readthedocs.io/en/latest/ai_policy.html
--->
+Please disclose the tool(s) used, how they were used, and specify what
+code or text is AI generated, e.g.:
 I used AI assistance for:
 - Code generation (e.g., when writing an implementation or fixing a bug)
 - Test/benchmark generation
 - Documentation (including examples)
 - Research and understanding
+
+Check exactly one of the following options by changing [ ] to [x].
+-->
+- [ ] I did **not** use AI to prepare this pull request.
+- [ ] I used AI to prepare this pull request. I prompted it to follow `AGENTS.md`. I have reviewed and understood every change, and I have described below how I used it and exactly which tool, model version, and effort setting.
+
+#### What does this implement/fix? Explain your changes
+
+<!-- Your description goes here. -->
