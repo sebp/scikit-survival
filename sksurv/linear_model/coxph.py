@@ -35,19 +35,15 @@ from ..util import _argsort_descending, check_array_survival
 __all__ = ["CoxPHSurvivalAnalysis"]
 
 
-def _group_boundaries(time, event):
-    """Return sample-group boundaries for descending-time sorted data.
+class _TimeGroups(NamedTuple):
+    """Index arrays describing the groups of samples sharing a unique time.
 
-    Parameters
+    The grouping only depends on the times, which must be sorted in
+    descending order; the event counts in `events_per_group` are derived
+    from the event indicator passed alongside the times.
+
+    Attributes
     ----------
-    time : ndarray, shape=(n_samples,)
-        Event/censoring times, sorted in descending order.
-
-    event : ndarray, shape=(n_samples,)
-        Boolean event indicator, sorted with `time`.
-
-    Returns
-    -------
     group_starts : ndarray, shape=(n_groups,)
         Index of the first sample of each unique-time group.
 
@@ -60,16 +56,38 @@ def _group_boundaries(time, event):
     events_per_group : ndarray, shape=(n_groups,), dtype=np.intp
         Number of events per group.
     """
-    n_samples = time.shape[0]
-    starts_new_group = np.empty(n_samples, dtype=bool)
-    starts_new_group[0] = True
-    starts_new_group[1:] = time[1:] != time[:-1]
-    group_starts = np.flatnonzero(starts_new_group)
-    group_sizes = np.diff(group_starts, append=n_samples)
-    group_ends = group_starts + group_sizes - 1
-    cumulative_events = np.cumsum(event, dtype=np.intp)[group_ends]
-    events_per_group = np.diff(cumulative_events, prepend=0)
-    return group_starts, group_sizes, group_ends, events_per_group
+
+    group_starts: np.ndarray
+    group_sizes: np.ndarray
+    group_ends: np.ndarray
+    events_per_group: np.ndarray
+
+    @classmethod
+    def from_sorted_survival_data(cls, time, event):
+        """Derive the group boundaries and event counts from survival data sorted in descending time order.
+
+        Parameters
+        ----------
+        time : ndarray, shape=(n_samples,)
+            Event/censoring times, sorted in descending order.
+
+        event : ndarray, shape=(n_samples,)
+            Boolean event indicator, sorted with `time`.
+
+        Returns
+        -------
+        _TimeGroups
+            The group boundaries and event counts; see `_TimeGroups`.
+        """
+        n_samples = time.shape[0]
+        starts_new_group = np.empty(n_samples, dtype=bool)
+        starts_new_group[0] = True
+        starts_new_group[1:] = time[1:] != time[:-1]
+        group_starts = np.flatnonzero(starts_new_group)
+        group_sizes = np.diff(group_starts, append=n_samples)
+        group_ends = group_starts + group_sizes - 1
+        events_per_group = np.add.reduceat(event, group_starts, dtype=np.intp)
+        return cls(group_starts, group_sizes, group_ends, events_per_group)
 
 
 class _EfronTies(NamedTuple):
@@ -86,13 +104,15 @@ class _EfronTies(NamedTuple):
     group_ends : ndarray, shape=(n_groups,)
         Index of the last sample of each group.
 
-    groups_with_events : ndarray, shape=(n_groups,)
+    group_has_events : ndarray, shape=(n_groups,)
         Boolean mask of groups that contain at least one event.
 
-    tie_counts : ndarray, shape=(n_groups_with_events,)
+    ``n_event_groups`` is the number of groups containing at least one event.
+
+    tie_counts : ndarray, shape=(n_event_groups,)
         Number of events of each group that contains events.
 
-    event_block_starts : ndarray, shape=(n_groups_with_events,)
+    event_block_starts : ndarray, shape=(n_event_groups,)
         Index of the first event term of each group in the concatenated list
         of event terms.
 
@@ -104,29 +124,46 @@ class _EfronTies(NamedTuple):
     group_starts: np.ndarray
     group_sizes: np.ndarray
     group_ends: np.ndarray
-    groups_with_events: np.ndarray
+    group_has_events: np.ndarray
     tie_counts: np.ndarray
     event_block_starts: np.ndarray
     efron_fraction: np.ndarray
 
+    @classmethod
+    def from_sorted_survival_data(cls, time, event):
+        """Derive the index arrays from survival data sorted in descending time order.
 
-def _efron_ties(time, event):
-    """Precompute the index arrays needed to expand Efron's tied-event terms."""
-    group_starts, group_sizes, group_ends, events_per_group = _group_boundaries(time, event)
-    groups_with_events = events_per_group > 0
-    tie_counts = events_per_group[groups_with_events]
-    event_block_starts = np.cumsum(tie_counts) - tie_counts
-    tie_rank = np.arange(tie_counts.sum()) - np.repeat(event_block_starts, tie_counts)
-    efron_fraction = tie_rank / np.repeat(tie_counts, tie_counts)
-    return _EfronTies(
-        group_starts=group_starts,
-        group_sizes=group_sizes,
-        group_ends=group_ends,
-        groups_with_events=groups_with_events,
-        tie_counts=tie_counts,
-        event_block_starts=event_block_starts,
-        efron_fraction=efron_fraction,
-    )
+        Parameters
+        ----------
+        time : ndarray, shape=(n_samples,)
+            Event/censoring times, sorted in descending order.
+
+        event : ndarray, shape=(n_samples,)
+            Boolean event indicator, sorted with `time`.
+
+        Returns
+        -------
+        _EfronTies
+            The index arrays needed to expand Efron's tied-event terms.
+        """
+        groups = _TimeGroups.from_sorted_survival_data(time, event)
+        group_has_events = groups.events_per_group > 0
+        tie_counts = groups.events_per_group[group_has_events]
+        block_starts = np.cumsum(tie_counts) - tie_counts  # exclusive prefix sum: start offset of each block
+        group_of_event = np.repeat(
+            np.arange(tie_counts.size), tie_counts
+        )  # index of the tie-group each event belongs to
+        tie_rank = np.arange(tie_counts.sum()) - block_starts[group_of_event]
+        efron_fraction = tie_rank / tie_counts[group_of_event]
+        return cls(
+            group_starts=groups.group_starts,
+            group_sizes=groups.group_sizes,
+            group_ends=groups.group_ends,
+            group_has_events=group_has_events,
+            tie_counts=tie_counts,
+            event_block_starts=block_starts,
+            efron_fraction=efron_fraction,
+        )
 
 
 def _rescaled_risk_scores(linear_predictor):
@@ -286,14 +323,12 @@ class _CoxPHOptimizer:
         self.no_alpha = np.all(self.alpha < np.finfo(self.alpha.dtype).eps)
         self._is_breslow = ties == "breslow"
         if self._is_breslow:
-            (
-                _,
-                self._group_sizes,
-                self._group_ends,
-                self._events_per_group,
-            ) = _group_boundaries(self.time, self.event)
+            groups = _TimeGroups.from_sorted_survival_data(self.time, self.event)
+            self._group_sizes = groups.group_sizes
+            self._group_ends = groups.group_ends
+            self._events_per_group = groups.events_per_group
         else:
-            self._ties = _efron_ties(self.time, self.event)
+            self._ties = _EfronTies.from_sorted_survival_data(self.time, self.event)
 
     def nlog_likelihood(self, w):
         """
@@ -328,8 +363,8 @@ class _CoxPHOptimizer:
         # the risk set at a unique time is the prefix of descending-time samples
         log_risk_set = np.logaddexp.accumulate(linear_predictor)[self._group_ends]
 
-        groups_with_events = self._events_per_group > 0
-        loss = np.sum(self._events_per_group[groups_with_events] * log_risk_set[groups_with_events]) / n_samples
+        group_has_events = self._events_per_group > 0
+        loss = np.sum(self._events_per_group[group_has_events] * log_risk_set[group_has_events]) / n_samples
         loss -= np.sum(linear_predictor[self.event]) / n_samples
 
         return loss
@@ -337,7 +372,7 @@ class _CoxPHOptimizer:
     def _nll_efron(self, linear_predictor):
         n_samples = linear_predictor.shape[0]
         ties = self._ties
-        groups_with_events = ties.groups_with_events
+        group_has_events = ties.group_has_events
 
         log_risk_set = np.logaddexp.accumulate(linear_predictor)[ties.group_ends]
         # D_t: sum of risk scores over the tied events at each unique time
@@ -345,12 +380,12 @@ class _CoxPHOptimizer:
 
         # D_t <= S_t, so the ratio is at most 1 up to rounding
         log_event_ratio = np.clip(
-            log_tied_event_risk[groups_with_events] - log_risk_set[groups_with_events],
+            log_tied_event_risk[group_has_events] - log_risk_set[group_has_events],
             -np.inf,
             0.0,
         )
 
-        log_denominator = np.repeat(log_risk_set[groups_with_events], ties.tie_counts)
+        log_denominator = np.repeat(log_risk_set[group_has_events], ties.tie_counts)
         log_denominator += np.log1p(-ties.efron_fraction * np.exp(np.repeat(log_event_ratio, ties.tie_counts)))
 
         return (log_denominator.sum() - linear_predictor[self.event].sum()) / n_samples
@@ -392,11 +427,9 @@ class _CoxPHOptimizer:
 
         # swap order of sums such that each subject j collects a weight
         # cumulative_weight_j = Σ_{i : t_i ≤ t_j} events_per_group_i / [Σ_{k : t_k ≥ t_i} exp(x_k * w)]
-        groups_with_events = events_per_group > 0
+        group_has_events = events_per_group > 0
         event_to_risk_ratio = np.zeros_like(risk_set_sum)
-        event_to_risk_ratio[groups_with_events] = (
-            events_per_group[groups_with_events] / risk_set_sum[groups_with_events]
-        )
+        event_to_risk_ratio[group_has_events] = events_per_group[group_has_events] / risk_set_sum[group_has_events]
         # cumulative sum ordered by ascending time
         cumulative_weight_by_group = np.cumsum(event_to_risk_ratio[::-1])[::-1]
         # expand to match number of samples
@@ -406,8 +439,8 @@ class _CoxPHOptimizer:
         gradient = (x.T @ weighted_risk_scores - x[self.event].sum(axis=0)) * inv_n_samples
 
         hessian = (x * weighted_risk_scores[:, np.newaxis]).T @ x
-        risk_set_mean_x = risk_set_x_sum[groups_with_events] / risk_set_sum[groups_with_events, np.newaxis]
-        risk_set_mean_x *= np.sqrt(events_per_group[groups_with_events])[:, np.newaxis]
+        risk_set_mean_x = risk_set_x_sum[group_has_events] / risk_set_sum[group_has_events, np.newaxis]
+        risk_set_mean_x *= np.sqrt(events_per_group[group_has_events])[:, np.newaxis]
         hessian = (hessian - risk_set_mean_x.T @ risk_set_mean_x) * inv_n_samples
 
         return gradient, hessian
@@ -416,7 +449,7 @@ class _CoxPHOptimizer:
         n_samples = x.shape[0]
         inv_n_samples = 1.0 / n_samples
         ties = self._ties
-        groups_with_events = ties.groups_with_events
+        group_has_events = ties.group_has_events
         tie_counts = ties.tie_counts
 
         risk_scores = _rescaled_risk_scores(linear_predictor)
@@ -430,7 +463,7 @@ class _CoxPHOptimizer:
         tied_event_risk_sum = np.add.reduceat(risk_scores_events, ties.event_block_starts)
         tied_event_risk_x_sum = np.add.reduceat(risk_scores_x_events, ties.event_block_starts, axis=0)
 
-        efron_denominator = np.repeat(risk_set_sum[groups_with_events], tie_counts)
+        efron_denominator = np.repeat(risk_set_sum[group_has_events], tie_counts)
         efron_denominator -= efron_fraction * np.repeat(tied_event_risk_sum, tie_counts)
 
         sum_inverse_denominator = np.add.reduceat(1.0 / efron_denominator, ties.event_block_starts)
@@ -438,12 +471,12 @@ class _CoxPHOptimizer:
 
         event_covariates = x[self.event]
         gradient_term_by_event_group = (
-            sum_inverse_denominator[:, np.newaxis] * risk_set_x_sum[groups_with_events]
+            sum_inverse_denominator[:, np.newaxis] * risk_set_x_sum[group_has_events]
             - sum_fraction_over_denominator[:, np.newaxis] * tied_event_risk_x_sum
         )
         gradient = (gradient_term_by_event_group.sum(axis=0) - event_covariates.sum(axis=0)) * inv_n_samples
 
-        mean_covariate_by_event_term = np.repeat(risk_set_x_sum[groups_with_events], tie_counts, axis=0)
+        mean_covariate_by_event_term = np.repeat(risk_set_x_sum[group_has_events], tie_counts, axis=0)
         mean_covariate_by_event_term -= efron_fraction[:, np.newaxis] * np.repeat(
             tied_event_risk_x_sum, tie_counts, axis=0
         )
@@ -454,7 +487,7 @@ class _CoxPHOptimizer:
         # cumulative-weight trick as Breslow; S_xx_t is the risk-set sum of
         # exp(eta_k) x_k x_k^T at unique time t.
         inverse_denominator_by_group = np.zeros_like(risk_set_sum)
-        inverse_denominator_by_group[groups_with_events] = sum_inverse_denominator
+        inverse_denominator_by_group[group_has_events] = sum_inverse_denominator
         cumulative_inverse_denominator_by_group = np.cumsum(inverse_denominator_by_group[::-1])[::-1]
         inverse_denominator_weight = np.repeat(cumulative_inverse_denominator_by_group, ties.group_sizes)
         hessian_risk_set_term = (x * (risk_scores * inverse_denominator_weight)[:, np.newaxis]).T @ x

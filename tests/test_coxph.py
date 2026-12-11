@@ -11,7 +11,7 @@ from sklearn.preprocessing import StandardScaler
 
 from sksurv.column import standardize
 from sksurv.datasets import load_breast_cancer
-from sksurv.linear_model.coxph import CoxPHSurvivalAnalysis, _CoxPHOptimizer, _group_boundaries
+from sksurv.linear_model.coxph import CoxPHSurvivalAnalysis, _CoxPHOptimizer, _TimeGroups
 from sksurv.preprocessing import OneHotEncoder
 
 
@@ -844,22 +844,20 @@ class TestCoxPH:
         time = np.array([3.0, 2.0, 2.0, 1.0, 1.0, 1.0])
         event = np.array([True, False, False, True, False, True])
 
-        group_starts, group_sizes, group_ends, events_per_group = _group_boundaries(time, event)
+        groups = _TimeGroups.from_sorted_survival_data(time, event)
 
-        assert_array_equal(group_starts, [0, 1, 3])
-        assert_array_equal(group_sizes, [1, 2, 3])
-        assert_array_equal(group_ends, [0, 2, 5])
-        assert_array_equal(events_per_group, [1, 0, 2])
-        assert events_per_group.dtype == np.intp
+        assert_array_equal(groups.group_starts, [0, 1, 3])
+        assert_array_equal(groups.group_sizes, [1, 2, 3])
+        assert_array_equal(groups.group_ends, [0, 2, 5])
+        assert_array_equal(groups.events_per_group, [1, 0, 2])
+        assert groups.events_per_group.dtype == np.intp
 
         # single group containing both censored and event observations
-        group_starts, group_sizes, group_ends, events_per_group = _group_boundaries(
-            np.full(3, 5.0), np.array([True, False, True])
-        )
-        assert_array_equal(group_starts, [0])
-        assert_array_equal(group_sizes, [3])
-        assert_array_equal(group_ends, [2])
-        assert_array_equal(events_per_group, [2])
+        groups = _TimeGroups.from_sorted_survival_data(np.full(3, 5.0), np.array([True, False, True]))
+        assert_array_equal(groups.group_starts, [0])
+        assert_array_equal(groups.group_sizes, [3])
+        assert_array_equal(groups.group_ends, [2])
+        assert_array_equal(groups.events_per_group, [2])
 
     @staticmethod
     @pytest.mark.parametrize("ties", ["breslow", "efron"])
