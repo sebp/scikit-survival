@@ -155,6 +155,22 @@ class LogrankTreeBuilder:
         return best_val, best_feat, best_stat
 
 
+@pytest.mark.parametrize(
+    "sample_weight, increments",
+    [
+        (None, [1 / 6, 1 / 4, 0]),
+        ([2, 1, 3, 1, 2, 1], [1 / 10, 2 / 8, 0]),
+        ([0.1] * 6, [0.1 / 0.6, 0.1 / 0.4, 0]),
+    ],
+)
+def test_risk_sets_with_tied_times(sample_weight, increments):
+    X = np.zeros((6, 1))
+    y = Surv.from_arrays([True, False, False, True, False, False], [2, 1, 3, 1, 3, 2])
+    tree = SurvivalTree().fit(X, y, sample_weight=sample_weight)
+    hazard = tree.predict_cumulative_hazard_function(X[:1], return_array=True)
+    assert_array_equal(hazard[0], np.cumsum(increments))
+
+
 def test_tree_one_split(veterans):
     X, y = veterans
     X = X.loc[:, "Karnofsky_score"].to_numpy()[:, np.newaxis]
