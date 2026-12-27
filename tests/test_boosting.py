@@ -678,6 +678,28 @@ class TestComponentwiseGradientBoosting:
             model.predict_cumulative_hazard_function(whas500_data.x)
 
 
+@pytest.mark.parametrize("model_cls", [ComponentwiseGradientBoostingSurvivalAnalysis, GradientBoostingSurvivalAnalysis])
+def test_ipcwls_fractional_times(model_cls):
+    X = np.arange(4).reshape(-1, 1)
+    y = Surv.from_arrays([True, False, True, True], [0.25, 0.5, 0.75, 1.5])
+    model = model_cls(loss="ipcwls", n_estimators=3, random_state=0).fit(X, y)
+
+    residuals = np.log(y["time"] / model.predict(X))
+    # One of the three individuals at risk at time 0.5 is censored.
+    weights = [1.0, 0.0, 1.5, 1.5]
+    assert model.train_score_[-1] == pytest.approx(np.average(residuals**2, weights=weights))
+
+
+@pytest.mark.parametrize("model_cls", [ComponentwiseGradientBoostingSurvivalAnalysis, GradientBoostingSurvivalAnalysis])
+def test_ipcwls_rejects_zero_time(model_cls):
+    X = np.arange(4).reshape(-1, 1)
+    y = Surv.from_arrays([True, False, True, True], [0.0, 0.5, 0.75, 1.5])
+    model = model_cls(loss="ipcwls", n_estimators=3, random_state=0)
+
+    with pytest.raises(ValueError, match="observed time contains values smaller or equal to zero"):
+        model.fit(X, y)
+
+
 @pytest.mark.parametrize(
     "model_cls,loss,dropout_rate",
     list(

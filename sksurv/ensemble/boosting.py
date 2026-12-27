@@ -39,7 +39,7 @@ from .._docstrings import append_cumulative_hazard_example, append_survival_func
 from ..base import SurvivalAnalysisMixin
 from ..linear_model.coxph import BreslowEstimator
 from ..util import check_array_survival
-from ._survival_loss import LOSS_FUNCTIONS, CensoredSquaredLoss, CoxPH, IPCWLeastSquaresError
+from ._survival_loss import LOSS_FUNCTIONS, CensoredSquaredLoss, CoxPH
 
 __all__ = ["ComponentwiseGradientBoostingSurvivalAnalysis", "GradientBoostingSurvivalAnalysis"]
 
@@ -404,7 +404,7 @@ class ComponentwiseGradientBoostingSurvivalAnalysis(BaseEnsemble, SurvivalAnalys
             self._clear_state()
 
         X = validate_data(self, ensure_eager_dataframe(X), ensure_min_samples=2)
-        event, time = check_array_survival(X, y)
+        event, time = check_array_survival(X, y, allow_time_zero=self.loss != "ipcwls")
 
         sample_weight = _check_sample_weight(sample_weight, X)
 
@@ -412,7 +412,7 @@ class ComponentwiseGradientBoostingSurvivalAnalysis(BaseEnsemble, SurvivalAnalys
         Xi = np.column_stack((np.ones(n_samples), X))
 
         self._loss = LOSS_FUNCTIONS[self.loss]()
-        if isinstance(self._loss, CensoredSquaredLoss | IPCWLeastSquaresError):
+        if isinstance(self._loss, CensoredSquaredLoss):
             time = np.log(time)
 
         if not self._is_fitted():
@@ -1224,7 +1224,7 @@ class GradientBoostingSurvivalAnalysis(BaseGradientBoosting, SurvivalAnalysisMix
             accept_sparse=["csr", "csc", "coo"],
             dtype=np.float32,
         )
-        event, time = check_array_survival(X, y)
+        event, time = check_array_survival(X, y, allow_time_zero=self.loss != "ipcwls")
 
         sample_weight_is_none = sample_weight is None
         sample_weight = _check_sample_weight(sample_weight, X)
@@ -1239,7 +1239,7 @@ class GradientBoostingSurvivalAnalysis(BaseGradientBoosting, SurvivalAnalysisMix
         # self.loss is guaranteed to be a string
         self._loss = self._get_loss(sample_weight=sample_weight)
 
-        if isinstance(self._loss, CensoredSquaredLoss | IPCWLeastSquaresError):
+        if isinstance(self._loss, CensoredSquaredLoss):
             time = np.log(time)
 
         if self.n_iter_no_change is not None:
