@@ -12,6 +12,7 @@ from sklearn.metrics import mean_squared_error
 from sksurv.column import categorical_to_numeric, standardize
 from sksurv.datasets import load_whas500
 from sksurv.ensemble import ComponentwiseGradientBoostingSurvivalAnalysis, GradientBoostingSurvivalAnalysis
+from sksurv.ensemble._survival_loss import CoxPH
 from sksurv.testing import FixtureParameterFactory, assert_cindex_almost_equal
 from sksurv.util import Surv
 
@@ -888,6 +889,70 @@ def test_param_sample_weight(sample_gb_class):
 
     with pytest.raises(ValueError, match=r"sample_weight.shape == \(8,\), expected \(5,\)!"):
         model.fit(x, y, [2, 4, 5, 6, 7, 1, 2, 7])
+
+
+def test_cox_case_weights_gradient():
+    y = Surv.from_arrays([True, False, True, True, False], [2, 5, 2, 3, 1])
+    weights = np.array([2.5, 0.0, 3.25, 1.5, 0.75])
+    prediction = np.array([0.4, 0.2, -0.3, 0.1, 0.8])
+    loss = CoxPH()
+
+    step = 1e-5 * np.eye(len(y))
+    expected = [
+        (loss(y, prediction - offset, weights) - loss(y, prediction + offset, weights)) / 2e-5 for offset in step
+    ]
+    gradient = loss.gradient(y, prediction, sample_weight=weights)
+    np.testing.assert_allclose(weights * gradient, expected, atol=1e-8)
+    assert gradient[1] == 0.0
+    assert abs(gradient[0] - loss.gradient(y, prediction)[0]) > 0.1
+
+
+@pytest.mark.parametrize("model_cls", [GradientBoostingSurvivalAnalysis, ComponentwiseGradientBoostingSurvivalAnalysis])
+def test_cox_case_weights_match_repeated_rows(model_cls):
+    X = np.array([[0.0], [1.0], [2.0], [3.0], [4.0], [5.0]])
+    y = Surv.from_arrays([True, False, True, True, True, False], [2, 4, 2, 1, 6, 8])
+    weights = [1, 2, 3, 1, 0, 2]
+    repeated = np.repeat(np.arange(len(y)), weights)
+    weighted = model_cls(n_estimators=5, random_state=0).fit(X, y, sample_weight=weights)
+    unweighted = model_cls(n_estimators=5, random_state=0).fit(X[repeated], y[repeated])
+
+    assert_array_equal(weighted.unique_times_, unweighted.unique_times_)
+    np.testing.assert_allclose(weighted.predict(X), unweighted.predict(X), atol=1e-12)
+    np.testing.assert_allclose(weighted.train_score_, unweighted.train_score_, atol=1e-12)
+    np.testing.assert_allclose(
+        weighted.predict_cumulative_hazard_function(X, return_array=True),
+        unweighted.predict_cumulative_hazard_function(X, return_array=True),
+        atol=1e-12,
+    )
+
+
+@pytest.mark.parametrize("model_cls", [GradientBoostingSurvivalAnalysis, ComponentwiseGradientBoostingSurvivalAnalysis])
+@pytest.mark.parametrize("subsample", [1.0, 0.8])
+def test_cox_case_weights_zero_rows(model_cls, subsample):
+    X = np.array([[0.0], [1.0], [2.0], [3.0], [4.0], [5.0]])
+    y = Surv.from_arrays([True, False, True, True, True, False], [2, 4, 3, 1, 6, 8])
+    weighted = model_cls(n_estimators=5, subsample=subsample, random_state=0).fit(
+        X, y, sample_weight=[1, 1, 1, 1, 1, 0]
+    )
+    unweighted = model_cls(n_estimators=5, subsample=subsample, random_state=0).fit(X[:-1], y[:-1])
+
+    assert_array_equal(weighted.predict(X), unweighted.predict(X))
+    assert_array_equal(weighted.train_score_, unweighted.train_score_)
+    assert_array_equal(weighted.unique_times_, unweighted.unique_times_)
+    assert_array_equal(
+        weighted.predict_survival_function(X, return_array=True),
+        unweighted.predict_survival_function(X, return_array=True),
+    )
+    if subsample < 1:
+        assert_array_equal(weighted.oob_scores_, unweighted.oob_scores_)
+
+
+def test_cox_case_weights_reject_negative(sample_gb_class):
+    model_cls, X, y = sample_gb_class
+    model = model_cls(n_estimators=2)
+
+    with pytest.raises(ValueError, match="Negative values in data passed to.*sample_weight"):
+        model.fit(X, y, sample_weight=[1, -1, 1, 1, 1])
 
 
 @pytest.mark.parametrize("loss", ["", "unknown", None])

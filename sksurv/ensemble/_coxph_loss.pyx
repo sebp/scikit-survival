@@ -19,12 +19,17 @@ cimport numpy as cnp
 cnp.import_array()
 
 
+cdef cnp.ndarray _exp_prediction(cnp.npy_double[:] y_pred, const cnp.npy_double[:] sample_weight):
+    return np.exp(y_pred, out=np.zeros(y_pred.shape[0]), where=np.asarray(sample_weight) > 0)
+
+
 @cython.wraparound(False)
 @cython.cdivision(True)
 @cython.boundscheck(False)
 def coxph_negative_gradient(cnp.npy_uint8[:] event,
                             cnp.npy_double[:] time,
-                            cnp.npy_double[:] y_pred):
+                            cnp.npy_double[:] y_pred,
+                            const cnp.npy_double[:] sample_weight):
     cdef cnp.npy_double s
     cdef int i
     cdef int j
@@ -33,18 +38,22 @@ def coxph_negative_gradient(cnp.npy_uint8[:] event,
     cdef cnp.ndarray[cnp.npy_double, ndim=1] gradient = cnp.PyArray_EMPTY(1, &n_samples, cnp.NPY_DOUBLE, 0)
     cdef cnp.npy_double[:] exp_tsj = cnp.PyArray_ZEROS(1, &n_samples, cnp.NPY_DOUBLE, 0)
 
-    cdef cnp.npy_double[:] exp_pred = np.exp(y_pred)
+    cdef cnp.npy_double[:] exp_pred = _exp_prediction(y_pred, sample_weight)
+    cdef cnp.npy_double[:] risk_score = np.multiply(sample_weight, exp_pred)
     with nogil:
         for i in range(n_samples):
             for j in range(n_samples):
                 if time[j] >= time[i]:
-                    exp_tsj[i] += exp_pred[j]
+                    exp_tsj[i] += risk_score[j]
 
         for i in range(n_samples):
+            if sample_weight[i] == 0:
+                gradient[i] = 0
+                continue
             s = 0
             for j in range(n_samples):
-                if event[j] and time[i] >= time[j]:
-                    s += exp_pred[i] / exp_tsj[j]
+                if event[j] and sample_weight[j] > 0 and time[i] >= time[j]:
+                    s += sample_weight[j] * exp_pred[i] / exp_tsj[j]
             gradient[i] = event[i] - s
 
     return gradient
@@ -55,17 +64,21 @@ def coxph_negative_gradient(cnp.npy_uint8[:] event,
 @cython.boundscheck(False)
 def coxph_loss(cnp.npy_uint8[:] event,
                cnp.npy_double[:] time,
-               cnp.npy_double[:] y_pred):
+               cnp.npy_double[:] y_pred,
+               const cnp.npy_double[:] sample_weight):
     cdef cnp.npy_intp n_samples = event.shape[0]
     cdef cnp.npy_double at_risk
     cdef cnp.npy_double loss = 0
+    cdef cnp.npy_double[:] risk_score = np.multiply(sample_weight, _exp_prediction(y_pred, sample_weight))
 
     with nogil:
         for i in range(n_samples):
+            if not event[i] or sample_weight[i] == 0:
+                continue
             at_risk = 0
             for j in range(n_samples):
                 if time[j] >= time[i]:
-                    at_risk += math.exp(y_pred[j])
-            loss += event[i] * (y_pred[i] - math.log(at_risk))
+                    at_risk += risk_score[j]
+            loss += sample_weight[i] * (y_pred[i] - math.log(at_risk))
 
     return - loss

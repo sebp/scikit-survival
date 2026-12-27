@@ -54,7 +54,7 @@ class BreslowEstimator:
         Unique event times.
     """
 
-    def fit(self, linear_predictor, event, time):
+    def fit(self, linear_predictor, event, time, sample_weight=None):
         """
         Compute baseline cumulative hazard function.
 
@@ -69,6 +69,10 @@ class BreslowEstimator:
         time : array-like, shape = (n_samples,)
             Contains event/censoring times.
 
+        sample_weight : ndarray, shape = (n_samples,), optional
+            Positive case weights for the observations included in the estimate.
+            If omitted, all observations have weight one.
+
         Returns
         -------
         object
@@ -79,17 +83,23 @@ class BreslowEstimator:
         risk_score = risk_score[order]
         uniq_times, n_events, n_at_risk, _ = _compute_counts(event, time, order)
 
-        divisor = np.empty(n_at_risk.shape, dtype=float)
-        value = np.sum(risk_score)
-        divisor[0] = value
-        k = 0
-        for i in range(1, len(n_at_risk)):
-            d = n_at_risk[i - 1] - n_at_risk[i]
-            value -= risk_score[k : (k + d)].sum()
-            k += d
-            divisor[i] = value
+        if sample_weight is None or np.all(sample_weight == 1.0):
+            divisor = np.empty(n_at_risk.shape, dtype=float)
+            value = np.sum(risk_score)
+            divisor[0] = value
+            k = 0
+            for i in range(1, len(n_at_risk)):
+                d = n_at_risk[i - 1] - n_at_risk[i]
+                value -= risk_score[k : (k + d)].sum()
+                k += d
+                divisor[i] = value
 
-        assert k == n_at_risk[0] - n_at_risk[-1]
+            assert k == n_at_risk[0] - n_at_risk[-1]
+        else:
+            group_start = n_at_risk[0] - n_at_risk
+            weight = sample_weight[order]
+            n_events = np.add.reduceat(weight * event[order], group_start)
+            divisor = np.cumsum((weight * risk_score)[::-1])[::-1][group_start]
 
         y = np.cumsum(n_events / divisor)
         self.cum_baseline_hazard_ = StepFunction(uniq_times, y)

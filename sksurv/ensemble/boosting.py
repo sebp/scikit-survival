@@ -73,22 +73,45 @@ class _ComponentwiseLeastSquares(BaseEstimator):
         return X[:, self.component] * self.coef_
 
 
-def _fit_stage_componentwise(X, residuals, sample_weight, **fit_params):  # pylint: disable=unused-argument
+def _fit_stage_componentwise(X, residuals, sample_weight, case_weight=None):
     """Fit component-wise weighted least squares model."""
     n_features = X.shape[1]
+
+    fit_residuals = residuals
+    error_weight = 1.0
+    if case_weight is not None:
+        # Transform both sides of the least-squares problem for Cox case weights.
+        sample_weight = np.sqrt(sample_weight)
+        fit_residuals = residuals * sample_weight
+        error_weight = np.sqrt(case_weight)
 
     base_learners = []
     error = np.empty(n_features)
     for component in range(n_features):
-        learner = _ComponentwiseLeastSquares(component).fit(X, residuals, sample_weight)
+        learner = _ComponentwiseLeastSquares(component).fit(X, fit_residuals, sample_weight)
         l_pred = learner.predict(X)
-        error[component] = squared_norm(residuals - l_pred)
+        error[component] = squared_norm((residuals - l_pred) * error_weight)
         base_learners.append(learner)
 
     # TODO: could use bottleneck.nanargmin for speed
     best_component = np.nanargmin(error)
     best_learner = base_learners[best_component]
     return best_learner
+
+
+def _remove_zero_weight_samples(X, event, time, sample_weight):
+    """Exclude zero-weight observations before splitting or fitting a Cox model."""
+    keep = sample_weight > 0
+    if keep.all():
+        return X, event, time, sample_weight
+
+    if np.count_nonzero(keep) < 2:
+        raise ValueError("At least two samples must have positive sample_weight.")
+    if not np.any(event[keep]):
+        raise ValueError("At least one event must have positive sample_weight.")
+    if issparse(X):
+        X = X.tocsr()
+    return X[keep], event[keep], time[keep], sample_weight[keep]
 
 
 class ComponentwiseGradientBoostingSurvivalAnalysis(BaseEnsemble, SurvivalAnalysisMixin):
@@ -309,6 +332,7 @@ class ComponentwiseGradientBoostingSurvivalAnalysis(BaseEnsemble, SurvivalAnalys
         n_samples = X.shape[0]
         # account for intercept
         y = np.fromiter(zip(event, time), dtype=[("event", bool), ("time", np.float64)])
+        case_weight = sample_weight if isinstance(self._loss, CoxPH) else None
 
         do_oob = self.subsample < 1.0
         if do_oob:
@@ -342,9 +366,9 @@ class ComponentwiseGradientBoostingSurvivalAnalysis(BaseEnsemble, SurvivalAnalys
             else:
                 subsample_weight = sample_weight
 
-            residuals = self._loss.gradient(y, y_pred, sample_weight=sample_weight)
+            residuals = self._loss.gradient(y, y_pred, sample_weight=case_weight)
 
-            best_learner = _fit_stage_componentwise(X, residuals, subsample_weight)
+            best_learner = _fit_stage_componentwise(X, residuals, subsample_weight, case_weight=case_weight)
             self.estimators_[i] = best_learner
 
             if do_dropout and i < len(scale) - 1:
@@ -392,6 +416,8 @@ class ComponentwiseGradientBoostingSurvivalAnalysis(BaseEnsemble, SurvivalAnalys
 
         sample_weight : array-like, shape = (n_samples,), optional
             Weights given to each sample. If omitted, all samples have weight 1.
+            With `loss='coxph'`, weights are non-negative case weights and
+            observations with zero weight are excluded from fitting.
 
         Returns
         -------
@@ -406,7 +432,12 @@ class ComponentwiseGradientBoostingSurvivalAnalysis(BaseEnsemble, SurvivalAnalys
         X = validate_data(self, ensure_eager_dataframe(X), ensure_min_samples=2)
         event, time = check_array_survival(X, y)
 
-        sample_weight = _check_sample_weight(sample_weight, X)
+        use_coxph = self.loss == "coxph"
+        sample_weight = _check_sample_weight(
+            sample_weight, X, dtype=np.float64 if use_coxph else None, ensure_non_negative=use_coxph
+        )
+        if use_coxph:
+            X, event, time, sample_weight = _remove_zero_weight_samples(X, event, time, sample_weight)
 
         n_samples = X.shape[0]
         Xi = np.column_stack((np.ones(n_samples), X))
@@ -443,13 +474,13 @@ class ComponentwiseGradientBoostingSurvivalAnalysis(BaseEnsemble, SurvivalAnalys
 
         self.n_estimators_ = self._fit(Xi, event, time, y_pred, sample_weight, self._rng, begin_at_stage)
 
-        self._set_baseline_model(X, event, time)
+        self._set_baseline_model(X, event, time, sample_weight)
         return self
 
-    def _set_baseline_model(self, X, event, time):
+    def _set_baseline_model(self, X, event, time, sample_weight):
         if isinstance(self._loss, CoxPH):
             risk_scores = self._predict(X)
-            self._baseline_model = BreslowEstimator().fit(risk_scores, event, time)
+            self._baseline_model = BreslowEstimator().fit(risk_scores, event, time, sample_weight=sample_weight)
         else:
             self._baseline_model = None
 
@@ -989,7 +1020,7 @@ class GradientBoostingSurvivalAnalysis(BaseGradientBoosting, SurvivalAnalysisMix
         neg_gradient = self._loss.gradient(
             y_true=y,
             raw_prediction=raw_predictions_copy,
-            sample_weight=None,  # We pass sample_weights to the tree directly.
+            sample_weight=sample_weight,  # Cox risk sets use case weights before the tree fit.
         )
 
         for k in range(self.n_trees_per_iteration_):
@@ -1196,6 +1227,8 @@ class GradientBoostingSurvivalAnalysis(BaseGradientBoosting, SurvivalAnalysisMix
 
         sample_weight : array-like, shape = (n_samples,), optional
             Weights given to each sample. If omitted, all samples have weight 1.
+            With `loss='coxph'`, weights are non-negative case weights and
+            observations with zero weight are excluded from fitting.
 
         monitor : callable, optional
             The monitor is called after each iteration with the current
@@ -1227,12 +1260,15 @@ class GradientBoostingSurvivalAnalysis(BaseGradientBoosting, SurvivalAnalysisMix
         event, time = check_array_survival(X, y)
 
         sample_weight_is_none = sample_weight is None
-        sample_weight = _check_sample_weight(sample_weight, X)
+        use_coxph = self.loss == "coxph"
+        sample_weight = _check_sample_weight(
+            sample_weight, X, dtype=np.float64 if use_coxph else None, ensure_non_negative=use_coxph
+        )
 
-        if sample_weight_is_none:
-            y = self._encode_y(y=y, sample_weight=None)
-        else:
-            y = self._encode_y(y=y, sample_weight=sample_weight)
+        y = self._encode_y(y=y, sample_weight=None if sample_weight_is_none else sample_weight)
+
+        if use_coxph:
+            X, event, time, sample_weight = _remove_zero_weight_samples(X, event, time, sample_weight)
 
         self._set_max_features()
 
@@ -1343,17 +1379,17 @@ class GradientBoostingSurvivalAnalysis(BaseGradientBoosting, SurvivalAnalysisMix
             self._shrink_state(n_stages)
         self.n_estimators_ = n_stages
 
-        self._set_baseline_model(X_train, event_train, time_train)
+        self._set_baseline_model(X_train, event_train, time_train, sample_weight_train)
 
         return self
 
-    def _set_baseline_model(self, X, event, time):
+    def _set_baseline_model(self, X, event, time, sample_weight):
         if isinstance(self._loss, CoxPH):
             X_pred = X
             if issparse(X):
                 X_pred = X.asformat("csr")
             risk_scores = self._predict(X_pred)
-            self._baseline_model = BreslowEstimator().fit(risk_scores, event, time)
+            self._baseline_model = BreslowEstimator().fit(risk_scores, event, time, sample_weight=sample_weight)
         else:
             self._baseline_model = None
 
