@@ -27,6 +27,7 @@ from sklearn.tree import DecisionTreeRegressor
 from sklearn.utils._param_validation import Interval, StrOptions
 from sklearn.utils.extmath import squared_norm
 from sklearn.utils.validation import (
+    _check_monotonic_cst,
     _check_sample_weight,
     check_array,
     check_is_fitted,
@@ -801,6 +802,17 @@ class GradientBoostingSurvivalAnalysis(BaseGradientBoosting, SurvivalAnalysisMix
         ``ccp_alpha`` will be chosen. By default, no pruning is performed.
         Values must be in the range `[0.0, inf)`.
 
+    monotonic_cst : array-like of int, dict of str to int, or None, optional, default: None
+        Constraint on the effect of each feature on :meth:`predict`, holding
+        the other features fixed. Use 1 for increasing, -1 for decreasing,
+        and 0 for unconstrained. A sequence follows the order of the input
+        features. A dict maps feature names to constraints and requires named
+        input columns. Features omitted from the dict are unconstrained.
+
+        The constraint applies to risk scores with `loss='coxph'` and to
+        predicted survival times with `loss='squared'` or `loss='ipcwls'`.
+        Constraints must stay the same when continuing a warm-start fit.
+
     Attributes
     ----------
     n_estimators_ : int
@@ -869,6 +881,7 @@ class GradientBoostingSurvivalAnalysis(BaseGradientBoosting, SurvivalAnalysisMix
         **BaseGradientBoosting._parameter_constraints,
         "loss": [StrOptions(frozenset(LOSS_FUNCTIONS.keys()))],
         "dropout_rate": [Interval(numbers.Real, 0.0, 1.0, closed="left")],
+        "monotonic_cst": ["array-like", dict, None],
     }
 
     def __init__(
@@ -893,6 +906,7 @@ class GradientBoostingSurvivalAnalysis(BaseGradientBoosting, SurvivalAnalysisMix
         dropout_rate=0.0,
         verbose=0,
         ccp_alpha=0.0,
+        monotonic_cst=None,
     ):
         super().__init__(
             loss=loss,
@@ -916,6 +930,7 @@ class GradientBoostingSurvivalAnalysis(BaseGradientBoosting, SurvivalAnalysisMix
             ccp_alpha=ccp_alpha,
         )
         self.dropout_rate = dropout_rate
+        self.monotonic_cst = monotonic_cst
 
     def _encode_y(self, y, sample_weight):
         self.n_trees_per_iteration_ = 1
@@ -943,6 +958,22 @@ class GradientBoostingSurvivalAnalysis(BaseGradientBoosting, SurvivalAnalysisMix
             max_features = max(1, int(self.max_features * self.n_features_in_))
 
         self.max_features_ = max_features
+
+    def _set_monotonic_cst(self):
+        constraints = self.monotonic_cst
+        if constraints is not None:
+            if isinstance(constraints, dict):
+                if any(not isinstance(name, str) for name in constraints):
+                    raise ValueError("monotonic_cst keys must be feature names (strings).")
+            elif np.ndim(constraints) != 1:
+                raise ValueError("monotonic_cst must be a one-dimensional array or a dict.")
+            constraints = _check_monotonic_cst(self, constraints).copy()
+            if not np.any(constraints):
+                constraints = None
+
+        if self._is_fitted() and not np.array_equal(constraints, getattr(self, "_monotonic_cst", None)):
+            raise ValueError("Cannot change monotonic_cst with warm_start=True.")
+        self._monotonic_cst = constraints
 
     def _update_with_dropout(self, i, X, raw_predictions, k, scale, random_state):
         # select base learners to be dropped for next iteration
@@ -1006,6 +1037,7 @@ class GradientBoostingSurvivalAnalysis(BaseGradientBoosting, SurvivalAnalysisMix
                 max_leaf_nodes=self.max_leaf_nodes,
                 random_state=random_state,
                 ccp_alpha=self.ccp_alpha,
+                monotonic_cst=self._monotonic_cst,
             )
 
             if self.subsample < 1.0:
@@ -1235,6 +1267,7 @@ class GradientBoostingSurvivalAnalysis(BaseGradientBoosting, SurvivalAnalysisMix
             y = self._encode_y(y=y, sample_weight=sample_weight)
 
         self._set_max_features()
+        self._set_monotonic_cst()
 
         # self.loss is guaranteed to be a string
         self._loss = self._get_loss(sample_weight=sample_weight)

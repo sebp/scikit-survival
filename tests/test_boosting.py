@@ -117,6 +117,82 @@ class TestGradientBoosting:
         ):
             model.predict(rng.standard_normal((10, 2)))
 
+    @pytest.mark.parametrize("loss", ["coxph", "squared", "ipcwls"])
+    def test_monotonic_predictions(self, loss):
+        first, second = np.meshgrid(np.arange(5), np.arange(5), indexing="ij")
+        X = np.column_stack((first.ravel(), second.ravel()))
+        time = np.exp(2 + (X[:, 0] - X[:, 1]) / 4)
+        if loss == "coxph":
+            time = 100 / time
+        y = Surv.from_arrays(np.ones(len(time), dtype=bool), time)
+        model = GradientBoostingSurvivalAnalysis(
+            loss=loss, n_estimators=8, dropout_rate=0.1, random_state=0, monotonic_cst=[1, -1]
+        ).fit(X, y)
+
+        for predictions in model.staged_predict(X):
+            grid = predictions.reshape(first.shape)
+            increasing = np.diff(grid, axis=0)
+            decreasing = np.diff(grid, axis=1)
+            assert np.all(increasing >= 0)
+            assert np.all(decreasing <= 0)
+
+        assert np.any(increasing > 0)
+        assert np.any(decreasing < 0)
+        assert_array_equal(model.predict(X), predictions)
+
+    def test_monotonic_constraints_by_name(self, dataframe_backend):
+        X = dataframe_backend.make_frame({"other": [0, 1, 0, 1, 0, 1], "risk": [2, 1, 2, 1, 0, 0]})
+        y = Surv.from_arrays([True, False, True, True, False, True], [1, 3, 2, 4, 5, 6])
+        named = GradientBoostingSurvivalAnalysis(n_estimators=5, random_state=0, monotonic_cst={"risk": 1}).fit(X, y)
+        positional = GradientBoostingSurvivalAnalysis(n_estimators=5, random_state=0, monotonic_cst=[0, 1]).fit(X, y)
+
+        assert_array_equal(named.predict(X), positional.predict(X))
+        assert_array_equal(named.estimators_[0, 0].monotonic_cst, [0, 1])
+
+    @pytest.mark.parametrize(
+        "constraints,match",
+        [
+            ({"risk": 1}, "with feature names"),
+            ({0: 1}, "keys must be feature names"),
+            ([1, 0], "1 features"),
+            ([2], "array-like of -1, 0 or 1"),
+            ([[1]], "one-dimensional"),
+        ],
+    )
+    def test_invalid_monotonic_constraints(self, constraints, match):
+        X = np.arange(4).reshape(-1, 1)
+        y = Surv.from_arrays([True, True, False, True], [2, 1, 3, 4])
+        model = GradientBoostingSurvivalAnalysis(n_estimators=2, monotonic_cst=constraints)
+
+        with pytest.raises(ValueError, match=match):
+            model.fit(X, y)
+
+    def test_unknown_monotonic_feature_name(self, dataframe_backend):
+        X = dataframe_backend.make_frame({"risk": [1, 0, 2, 3]})
+        y = Surv.from_arrays([True, True, False, True], [2, 1, 3, 4])
+        model = GradientBoostingSurvivalAnalysis(n_estimators=2, monotonic_cst={"unknown": 1})
+
+        with pytest.raises(ValueError, match="unexpected feature names"):
+            model.fit(X, y)
+
+    def test_monotonic_constraints_warm_start(self):
+        X = np.arange(6).reshape(-1, 1)
+        y = Surv.from_arrays([True, True, False, True, True, True], [5, 6, 4, 3, 1, 2])
+        constraints = np.array([1], dtype=np.int8)
+        model = GradientBoostingSurvivalAnalysis(
+            n_estimators=2, warm_start=True, monotonic_cst=constraints, random_state=0
+        )
+        model.fit(X, y)
+        model.set_params(n_estimators=4).fit(X, y)
+
+        predictions = model.predict(X)
+        assert np.all(np.diff(predictions) >= 0)
+        constraints[0] = -1
+        model.set_params(n_estimators=5)
+        with pytest.raises(ValueError, match="change monotonic_cst with warm_start=True"):
+            model.fit(X, y)
+        assert_array_equal(model.predict(X), predictions)
+
     def test_fit_subsample(self):
         idx = np.array(
             [
