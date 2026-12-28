@@ -29,7 +29,7 @@ I used AI assistance for:
 Check exactly one of the following options by changing [ ] to [x].
 -->
 - [ ] I did **not** use AI to prepare this pull request.
-- [ ] I used AI to prepare this pull request. I prompted it to follow `AGENTS.md`. I have reviewed and understood every change, and I have described below how I used it and exactly which tool, model version, and effort setting.
+- [ ] I used AI to prepare this pull request according to the [AI policy](https://scikit-survival.readthedocs.io/en/latest/ai_policy.html). I prompted it to follow `AGENTS.md`. I have reviewed and understood every change, and I have described below how I used it and exactly which tool, model version, and effort setting.
 
 #### What does this implement/fix? Explain your changes
 
