@@ -190,7 +190,7 @@ class IPCRidge(Ridge, SurvivalAnalysisMixin):
             Fitted estimator.
         """
         X = ensure_eager_dataframe(X)
-        event, time = check_array_survival(X, y)
+        event, time = check_array_survival(X, y, dtype=np.float64)
 
         weights = ipc_weights(event, time)
         super().fit(X, np.log(time), sample_weight=weights)

@@ -27,6 +27,15 @@ from ._dataframe import (
 __all__ = ["check_array_survival", "check_y_survival", "Surv"]
 
 
+def _argsort_descending(values, axis=-1):
+    """Return indices sorting values in descending order while preserving tie order."""
+    if np.issubdtype(values.dtype, np.integer):
+        key = ~values
+    else:
+        key = -values
+    return np.argsort(key, axis=axis, kind="mergesort")
+
+
 class Surv:
     """
     A helper class to create a structured array for survival analysis.
@@ -174,7 +183,14 @@ class Surv:
         )
 
 
-def check_y_survival(y_or_event, *args, allow_all_censored=False, allow_time_zero=True, competing_risks=False):
+def check_y_survival(
+    y_or_event,
+    *args,
+    allow_all_censored=False,
+    allow_time_zero=True,
+    competing_risks=False,
+    dtype="numeric",
+):
     """
     Check that array correctly represents an outcome for survival analysis.
 
@@ -201,13 +217,20 @@ def check_y_survival(y_or_event, *args, allow_all_censored=False, allow_time_zer
     competing_risks : bool, optional, default: False
         Whether there are multiple risks (see `y_or_event`).
 
+    dtype : 'numeric', type, list of type or None, default='numeric'
+        Data type of result. If None, the dtype of the input is preserved.
+        If "numeric", dtype is preserved unless input dtype is object.
+        If dtype is a list of types, conversion on the first type is only
+        performed if the dtype of the input is not in the list.
+        See :func:`sklearn.utils.check_array`.
+
     Returns
     -------
     event : array, shape=[n_samples,], dtype=bool
         Binary event indicator.
 
-    time : array, shape=[n_samples,], dtype=float
-        Time of event or censoring.
+    time : array, shape=[n_samples,]
+        Time of event or censoring, cast to ``dtype``, if specified.
     """
     if len(args) == 0:
         y = y_or_event
@@ -240,7 +263,7 @@ def check_y_survival(y_or_event, *args, allow_all_censored=False, allow_time_zer
             return_val.append(yt)
             continue
 
-        yt = check_array(yt, ensure_2d=False)
+        yt = check_array(yt, ensure_2d=False, dtype=dtype)
         if not np.issubdtype(yt.dtype, np.number):
             raise ValueError(f"time must be numeric, but found {yt.dtype} for argument {i + 2}")
 
@@ -307,8 +330,12 @@ def check_array_survival(X, y, **kwargs):
     event : array, shape=[n_samples,], dtype=bool
         Binary event indicator.
 
-    time : array, shape=[n_samples,], dtype=float
+    time : array, shape=[n_samples,]
         Time of event or censoring.
+        If ``dtype`` is specified via ``kwargs``, the array
+        is cast to the specified data type, otherwise the
+        input dtype is preserved.
+        See :func:`check_y_survival`.
     """
     event, time = check_y_survival(y, **kwargs)
     check_consistent_length(X, event, time)

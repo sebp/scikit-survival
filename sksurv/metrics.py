@@ -21,7 +21,7 @@ from sklearn.utils.validation import check_array, check_consistent_length, check
 
 from .exceptions import NoComparablePairException
 from .nonparametric import CensoringDistributionEstimator, SurvivalFunctionEstimator
-from .util import check_y_survival
+from .util import _argsort_descending, check_y_survival
 
 __all__ = [
     "as_concordance_index_ipcw_scorer",
@@ -495,7 +495,7 @@ def cumulative_dynamic_auc(survival_train, survival_test, estimate, times, tied_
     ipcw = np.broadcast_to(ipcw[:, np.newaxis], (n_samples, n_times))
 
     # sort each time point (columns) by risk score (descending)
-    o = np.argsort(-estimate, axis=0)
+    o = _argsort_descending(estimate, axis=0)
     test_time = np.take_along_axis(test_time, o, axis=0)
     test_event = np.take_along_axis(test_event, o, axis=0)
     estimate = np.take_along_axis(estimate, o, axis=0)

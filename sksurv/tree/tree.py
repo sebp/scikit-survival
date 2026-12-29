@@ -318,8 +318,7 @@ class SurvivalTree(BaseEstimator, SurvivalAnalysisMixin):
                 accept_sparse="csc",
                 ensure_all_finite=False,
             )
-            event, time = check_array_survival(X, y)
-            time = time.astype(np.float64)
+            event, time = check_array_survival(X, y, dtype=np.float64)
             self.unique_times_, self.is_event_time_ = get_unique_times(time, event)
             missing_values_in_feature_mask = self._compute_missing_values_in_feature_mask(X)
             if issparse(X):

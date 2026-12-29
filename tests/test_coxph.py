@@ -1138,3 +1138,24 @@ class TestCoxPH:
             actual_y = [ff(v) for v in expected_x]
             assert_fn(actual_y)
             assert_array_almost_equal(actual_y, expected_y[i, :])
+
+
+@pytest.mark.parametrize("ties", ["breslow", "efron"])
+@pytest.mark.parametrize("time_dtype", [np.uint8, np.uint64])
+def test_fit_unsigned_time_matches_signed(make_survival_array, ties, time_dtype):
+    rng = np.random.default_rng(0)
+    n_samples = 100
+    X = rng.standard_normal((n_samples, 4))
+    event = rng.random(n_samples) < 0.7
+    event[0] = True
+    time = rng.integers(0, 30, size=n_samples)
+    time[0] = 0
+
+    y_signed = make_survival_array(event, time, np.int64)
+    y_unsigned = make_survival_array(event, time, time_dtype)
+
+    est_signed = CoxPHSurvivalAnalysis(alpha=1.0, ties=ties).fit(X, y_signed)
+    est_unsigned = CoxPHSurvivalAnalysis(alpha=1.0, ties=ties).fit(X, y_unsigned)
+
+    assert_array_almost_equal(est_signed.coef_, est_unsigned.coef_)
+    assert_array_almost_equal(est_signed.predict(X), est_unsigned.predict(X))
