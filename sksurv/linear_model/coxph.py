@@ -18,9 +18,12 @@ import numbers
 import warnings
 
 import numpy as np
+import pandas as pd
 from scipy.linalg import solve
 from sklearn.base import BaseEstimator
 from sklearn.exceptions import ConvergenceWarning
+from sklearn.utils import _safe_indexing
+from sklearn.utils._indexing import _get_column_indices
 from sklearn.utils._param_validation import Interval, StrOptions
 from sklearn.utils.validation import check_array, check_is_fitted, validate_data
 
@@ -308,6 +311,55 @@ class _CoxPHOptimizer:
         self.hessian = hessian
 
 
+class _StratifiedCoxPHOptimizer:
+    """
+    Combine one :class:`_CoxPHOptimizer` per stratum.
+
+    The partial log-likelihood of a stratified Cox model is the sum
+    of the partial log-likelihoods of the individual strata.
+
+    Parameters
+    ----------
+    X : ndarray, shape=(n_samples, n_features)
+        The feature matrix.
+
+    event : ndarray, shape=(n_samples,)
+        The event indicator.
+
+    time : ndarray, shape=(n_samples,)
+        The event/censoring times.
+
+    alpha : ndarray, shape=(n_features,)
+        The regularization parameters.
+
+    ties : {'breslow', 'efron'}
+        The method to handle tied event times.
+
+    strata : dict
+        Maps each stratum to the row indices of its samples.
+    """
+
+    def __init__(self, X, event, time, alpha, ties, strata):
+        # Every optimizer averages over its own samples, the weights turn this into
+        # an average over all samples. Every optimizer also adds the penalty,
+        # dividing alpha by the number of strata ensures it is counted only once.
+        self.weights = [len(idx) / X.shape[0] for idx in strata.values()]
+        self.optimizers = [
+            _CoxPHOptimizer(X[idx], event[idx], time[idx], alpha / len(strata), ties) for idx in strata.values()
+        ]
+
+    def nlog_likelihood(self, w):
+        """Compute negative partial log-likelihood with respect to `w`."""
+        return sum(f * opt.nlog_likelihood(w) for f, opt in zip(self.weights, self.optimizers))
+
+    def update(self, w):
+        """Compute gradient and Hessian matrix with respect to `w`."""
+        for opt in self.optimizers:
+            opt.update(w)
+        self.gradient = sum(f * opt.gradient for f, opt in zip(self.weights, self.optimizers))
+        self.hessian = sum(f * opt.hessian for f, opt in zip(self.weights, self.optimizers))
+
+
 class _VerboseReporter:
     """
     Helper class to report optimization progress.
@@ -389,16 +441,26 @@ class CoxPHSurvivalAnalysis(BaseEstimator, SurvivalAnalysisMixin):
         Specifies the amount of additional debug information
         during optimization.
 
+    strata : str, int, array-like of str or int, or None, optional, default: None
+        Names (dataframes only) or indices of the columns in `X` that define
+        the strata. Samples are only compared to samples in the same stratum,
+        and each stratum has its own baseline hazard function, whereas
+        coefficients are shared. Columns in `strata` are not used as features.
+
     Attributes
     ----------
     coef_ : ndarray, shape = (n_features,)
-        Coefficients of the model.
+        Coefficients of the model. Columns in `strata` do not have a coefficient.
 
-    cum_baseline_hazard_ : :class:`sksurv.functions.StepFunction`
+    cum_baseline_hazard_ : :class:`sksurv.functions.StepFunction` or dict
         Estimated baseline cumulative hazard function.
+        If `strata` is set, a dict with one function for each stratum.
+        Keys are the values of the strata column, or tuples of values
+        if there are multiple strata columns.
 
-    baseline_survival_ : :class:`sksurv.functions.StepFunction`
+    baseline_survival_ : :class:`sksurv.functions.StepFunction` or dict
         Estimated baseline survival function.
+        If `strata` is set, a dict with one function for each stratum.
 
     n_features_in_ : int
         Number of features seen during ``fit``.
@@ -407,13 +469,31 @@ class CoxPHSurvivalAnalysis(BaseEstimator, SurvivalAnalysisMixin):
         Names of features seen during ``fit``. Defined only when `X`
         has feature names that are all strings.
 
-    unique_times_ : ndarray, shape = (n_unique_times,)
+    unique_times_ : ndarray, shape = (n_unique_times,) or dict
         Unique time points.
+        If `strata` is set, a dict with one array for each stratum.
 
     See Also
     --------
     sksurv.linear_model.CoxnetSurvivalAnalysis
         Cox proportional hazards model with l1 (LASSO) and l2 (ridge) penalty.
+
+    Notes
+    -----
+    If `strata` is set, each stratum has its own follow-up period, and survival
+    and cumulative hazard functions are unknown after the last time point in
+    a stratum. Evaluating a predicted :class:`sksurv.functions.StepFunction`
+    at a later time raises an error, and the corresponding values are NaN
+    if ``return_array=True``. Therefore, metrics that evaluate predictions at
+    specific time points, such as :func:`sksurv.metrics.brier_score` and
+    :func:`sksurv.metrics.integrated_brier_score`, should only use times
+    up to the end of the stratum with the shortest follow-up (see Examples).
+    When using cross-validation, this time can differ between folds.
+
+    Risk scores returned by :meth:`predict` do not include differences between
+    strata, because those are part of the baseline hazard functions. Hence, metrics
+    based on risk scores, such as the concordance index returned by :meth:`score`,
+    should be interpreted with care if they compare samples from different strata.
 
     References
     ----------
@@ -422,6 +502,35 @@ class CoxPHSurvivalAnalysis(BaseEstimator, SurvivalAnalysisMixin):
     .. [2] Breslow, N. E. (1974). "Covariance Analysis of Censored Survival Data". Biometrics, 30, 89–99.
     .. [3] Efron, B. (1977). "The Efficiency of Cox’s Likelihood Function for Censored Data".
            Journal of the American Statistical Association, 72, 557–565.
+
+    Examples
+    --------
+    Fit a model with a separate baseline hazard function for each cell type.
+
+    >>> import numpy as np
+    >>> from sksurv.datasets import load_veterans_lung_cancer
+    >>> from sksurv.linear_model import CoxPHSurvivalAnalysis
+    >>> from sksurv.metrics import integrated_brier_score
+    >>> X, y = load_veterans_lung_cancer()
+    >>> X = X[["Age_in_years", "Karnofsky_score", "Celltype"]]
+    >>> estimator = CoxPHSurvivalAnalysis(strata="Celltype").fit(X, y)
+    >>> sorted(estimator.baseline_survival_)
+    ['adeno', 'large', 'smallcell', 'squamous']
+
+    Compute the integrated Brier score using times that are covered by all strata.
+
+    >>> end = min(times[-1] for times in estimator.unique_times_.values())
+    >>> times = np.arange(30, end, 5)
+    >>> surv_funcs = estimator.predict_survival_function(X)
+    >>> estimates = np.vstack([fn(times) for fn in surv_funcs])
+    >>> score = integrated_brier_score(y, y, estimates, times)
+
+    Alternatively, assume that functions remain constant after the last time point
+    in a stratum. This can be severely biased if follow-up differs between strata.
+
+    >>> import pandas as pd
+    >>> surv = estimator.predict_survival_function(X, return_array=True)
+    >>> surv_filled = pd.DataFrame(surv).ffill(axis=1).to_numpy()
     """
 
     _parameter_constraints: dict = {
@@ -430,28 +539,65 @@ class CoxPHSurvivalAnalysis(BaseEstimator, SurvivalAnalysisMixin):
         "n_iter": [Interval(numbers.Integral, 1, None, closed="left")],
         "tol": [Interval(numbers.Real, 0, None, closed="left")],
         "verbose": ["verbose"],
+        "strata": [str, numbers.Integral, "array-like", None],
     }
 
-    def __init__(self, alpha=0, *, ties="breslow", n_iter=100, tol=1e-9, verbose=0):
+    def __init__(self, alpha=0, *, ties="breslow", n_iter=100, tol=1e-9, verbose=0, strata=None):
         self.alpha = alpha
         self.ties = ties
         self.n_iter = n_iter
         self.tol = tol
         self.verbose = verbose
+        self.strata = strata
 
         self._baseline_model = BreslowEstimator()
 
+    def _get_baseline_attribute(self, name):
+        if isinstance(self._baseline_model, dict):
+            return {key: getattr(model, name) for key, model in self._baseline_model.items()}
+        return getattr(self._baseline_model, name)
+
     @property
     def cum_baseline_hazard_(self):
-        return self._baseline_model.cum_baseline_hazard_
+        return self._get_baseline_attribute("cum_baseline_hazard_")
 
     @property
     def baseline_survival_(self):
-        return self._baseline_model.baseline_survival_
+        return self._get_baseline_attribute("baseline_survival_")
 
     @property
     def unique_times_(self):
-        return self._baseline_model.unique_times_
+        return self._get_baseline_attribute("unique_times_")
+
+    def _validate_X(self, X, reset, **kwargs):
+        """Return the features and a dict with the row indices of each stratum (None without strata)."""
+        X = ensure_eager_dataframe(X)
+        if self.strata is None:
+            return validate_data(self, X, reset=reset, **kwargs), None
+
+        validate_data(self, X, reset=reset, skip_check_array=True)
+        if not hasattr(X, "shape"):
+            X = np.asarray(X, dtype=object)
+
+        strata_idx = _get_column_indices(X, self.strata)
+        feature_idx = [i for i in range(X.shape[1]) if i not in strata_idx]
+
+        values = np.asarray(_safe_indexing(X, strata_idx, axis=1), dtype=object)
+        if pd.isna(values).any():
+            raise ValueError("strata must not contain missing values")
+
+        strata = {}
+        for i, row in enumerate(values):
+            key = row[0] if len(row) == 1 else tuple(row)
+            strata.setdefault(key, []).append(i)
+
+        X = check_array(_safe_indexing(X, feature_idx, axis=1), estimator=self, input_name="X", **kwargs)
+        return X, strata
+
+    def _fit_baseline_model(self, risk_scores, event, time, strata):
+        if strata is None:
+            return BreslowEstimator().fit(risk_scores, event, time)
+        return {key: BreslowEstimator().fit(risk_scores[idx], event[idx], time[idx]) for key, idx in strata.items()}
 
     def fit(self, X, y):
         """
@@ -474,7 +620,7 @@ class CoxPHSurvivalAnalysis(BaseEstimator, SurvivalAnalysisMixin):
         """
         self._validate_params()
 
-        X = validate_data(self, ensure_eager_dataframe(X), ensure_min_samples=2, dtype=np.float64)
+        X, strata = self._validate_X(X, reset=True, ensure_min_samples=2, dtype=np.float64)
         event, time = check_array_survival(X, y)
 
         if isinstance(self.alpha, numbers.Real | numbers.Integral):
@@ -489,7 +635,10 @@ class CoxPHSurvivalAnalysis(BaseEstimator, SurvivalAnalysisMixin):
         if alphas.shape[0] != X.shape[1]:
             raise ValueError(f"Length alphas ({alphas.shape[0]}) must match number of features ({X.shape[1]}).")
 
-        optimizer = _CoxPHOptimizer(X, event, time, alphas, self.ties)
+        if strata is None:
+            optimizer = _CoxPHOptimizer(X, event, time, alphas, self.ties)
+        else:
+            optimizer = _StratifiedCoxPHOptimizer(X, event, time, alphas, self.ties, strata)
 
         verbose_reporter = _VerboseReporter(self.verbose)
         w = np.zeros(X.shape[1])
@@ -537,7 +686,7 @@ class CoxPHSurvivalAnalysis(BaseEstimator, SurvivalAnalysisMixin):
             i += 1
 
         self.coef_ = w
-        self._baseline_model.fit(np.dot(X, self.coef_), event, time)
+        self._baseline_model = self._fit_baseline_model(np.dot(X, self.coef_), event, time, strata)
         return self
 
     def predict(self, X):
@@ -561,9 +710,35 @@ class CoxPHSurvivalAnalysis(BaseEstimator, SurvivalAnalysisMixin):
         """
         check_is_fitted(self, "coef_")
 
-        X = validate_data(self, ensure_eager_dataframe(X), reset=False)
+        X, _ = self._validate_X(X, reset=False)
 
         return np.dot(X, self.coef_)
+
+    def _predict_stratified_function(self, func_name, X, return_array, initial_value):
+        """Predict functions using the baseline model of each sample's stratum."""
+        check_is_fitted(self, "coef_")
+
+        X, strata = self._validate_X(X, reset=False)
+        unknown = [key for key in strata if key not in self._baseline_model]
+        if unknown:
+            raise ValueError(f"X contains strata that were not seen during fit: {unknown}")
+
+        risk_scores = np.dot(X, self.coef_)
+        fns = np.empty(X.shape[0], dtype=object)
+        for key, idx in strata.items():
+            fns[idx] = getattr(self._baseline_model[key], func_name)(risk_scores[idx])
+
+        if not return_array:
+            return fns
+
+        times = np.unique(np.concatenate(list(self.unique_times_.values())))
+        # values after the last time point of a stratum are unknown
+        arr = np.full((X.shape[0], times.shape[0]), np.nan)
+        for i, fn in enumerate(fns):
+            arr[i, times < fn.x[0]] = initial_value
+            observed = (times >= fn.x[0]) & (times <= fn.x[-1])
+            arr[i, observed] = fn(times[observed])
+        return arr
 
     @append_cumulative_hazard_example(estimator_mod="linear_model", estimator_class="CoxPHSurvivalAnalysis")
     def predict_cumulative_hazard_function(self, X, return_array=False):
@@ -596,6 +771,8 @@ class CoxPHSurvivalAnalysis(BaseEstimator, SurvivalAnalysisMixin):
             returned, where `n_unique_times` is the number of unique
             event times in the training data. Each row represents the cumulative
             hazard function of an individual evaluated at `unique_times_`.
+            If `strata` is set, columns are the sorted unique times of all strata
+            combined, and values after the last time of a sample's stratum are NaN.
 
         Returns
         -------
@@ -609,6 +786,11 @@ class CoxPHSurvivalAnalysis(BaseEstimator, SurvivalAnalysisMixin):
         Examples
         --------
         """
+        if self.strata is not None:
+            return self._predict_stratified_function(
+                "get_cumulative_hazard_function", X, return_array, initial_value=0.0
+            )
+
         return self._predict_cumulative_hazard_function(self._baseline_model, self.predict(X), return_array)
 
     @append_survival_function_example(estimator_mod="linear_model", estimator_class="CoxPHSurvivalAnalysis")
@@ -642,6 +824,8 @@ class CoxPHSurvivalAnalysis(BaseEstimator, SurvivalAnalysisMixin):
             returned, where `n_unique_times` is the number of unique
             event times in the training data. Each row represents the survival
             function of an individual evaluated at `unique_times_`.
+            If `strata` is set, columns are the sorted unique times of all strata
+            combined, and values after the last time of a sample's stratum are NaN.
 
         Returns
         -------
@@ -655,4 +839,7 @@ class CoxPHSurvivalAnalysis(BaseEstimator, SurvivalAnalysisMixin):
         Examples
         --------
         """
+        if self.strata is not None:
+            return self._predict_stratified_function("get_survival_function", X, return_array, initial_value=1.0)
+
         return self._predict_survival_function(self._baseline_model, self.predict(X), return_array)

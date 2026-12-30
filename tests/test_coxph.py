@@ -11,8 +11,11 @@ from sklearn.preprocessing import StandardScaler
 
 from sksurv.column import standardize
 from sksurv.datasets import load_breast_cancer
-from sksurv.linear_model.coxph import CoxPHSurvivalAnalysis, _CoxPHOptimizer
+from sksurv.functions import StepFunction
+from sksurv.linear_model.coxph import CoxPHSurvivalAnalysis, _CoxPHOptimizer, _StratifiedCoxPHOptimizer
+from sksurv.metrics import integrated_brier_score
 from sksurv.preprocessing import OneHotEncoder
+from sksurv.util import Surv
 
 
 @pytest.fixture()
@@ -1138,3 +1141,205 @@ class TestCoxPH:
             actual_y = [ff(v) for v in expected_x]
             assert_fn(actual_y)
             assert_array_almost_equal(actual_y, expected_y[i, :])
+
+
+def make_two_strata():
+    """Two strata without overlap in time: 8-12 and 1-3."""
+    x = np.array([[0, 1], [0, 0], [0, 2], [1, 1], [1, 0], [1, 2]], dtype=float)
+    y = Surv.from_arrays(np.ones(6, dtype=bool), np.array([10, 12, 8, 3, 2, 1], dtype=float))
+    return x, y
+
+
+class TestStratifiedCoxPH:
+    """Expected values have been computed with lifelines 0.30.3, which uses Efron's method for ties."""
+
+    coef_wexp = {
+        "fin": -0.3801540987,
+        "age": -0.0582134791,
+        "race": 0.3065694493,
+        "mar": -0.4538716297,
+        "paro": -0.0827389105,
+        "prio": 0.0907436423,
+    }
+    coef_wexp_mar = {
+        "fin": -0.3737226659,
+        "age": -0.0554494684,
+        "race": 0.3369681706,
+        "paro": -0.0397524952,
+        "prio": 0.0933982472,
+    }
+
+    @pytest.mark.parametrize(
+        "strata,expected", [("wexp", coef_wexp), (["wexp"], coef_wexp), (["wexp", "mar"], coef_wexp_mar)]
+    )
+    def test_fit(self, rossi, strata, expected):
+        cph = CoxPHSurvivalAnalysis(ties="efron", strata=strata).fit(rossi.x, rossi.y)
+
+        assert_array_almost_equal(cph.coef_, list(expected.values()))
+
+        x_features = rossi.x.loc[:, list(expected)]
+        assert_array_almost_equal(cph.predict(rossi.x), x_features.to_numpy() @ cph.coef_)
+
+    @pytest.mark.parametrize("strata", [3, [3], -4])
+    def test_fit_numpy(self, rossi, strata):
+        cph = CoxPHSurvivalAnalysis(ties="efron", strata=strata).fit(rossi.x.to_numpy(), rossi.y)
+
+        assert_array_almost_equal(cph.coef_, list(self.coef_wexp.values()))
+
+    def test_fit_string_column(self, rossi, dataframe_backend):
+        data = {name: rossi.x[name].to_numpy() for name in rossi.x.columns}
+        data["wexp"] = ["yes" if v == 1 else "no" for v in data["wexp"]]
+        x = dataframe_backend.make_frame(data)
+
+        cph = CoxPHSurvivalAnalysis(ties="efron", strata="wexp").fit(x, rossi.y)
+
+        assert_array_almost_equal(cph.coef_, list(self.coef_wexp.values()))
+        assert set(cph.unique_times_) == {"yes", "no"}
+        assert cph.predict(x).shape == (x.shape[0],)
+
+    def test_baseline(self, rossi):
+        cph = CoxPHSurvivalAnalysis(ties="efron", strata="wexp").fit(rossi.x, rossi.y)
+
+        times = [1, 10, 25, 52]
+        expected = {
+            0: [0.0120618881, 0.1110307283, 0.4337297385, 0.9525844057],
+            1: [0.0, 0.0866948547, 0.2833015891, 0.8605101982],
+        }
+        assert set(cph.cum_baseline_hazard_) == set(expected)
+        for key, cum_hazard in expected.items():
+            # the first time point in a stratum can be after week 1
+            keep = np.array(times) >= cph.unique_times_[key][0]
+            actual = cph.cum_baseline_hazard_[key](np.array(times)[keep])
+            assert_array_almost_equal(actual, np.array(cum_hazard)[keep])
+            assert_array_almost_equal(cph.baseline_survival_[key](np.array(times)[keep]), np.exp(-actual))
+
+    @pytest.mark.parametrize("ties", ["breslow", "efron"])
+    def test_gradient(self, rossi, ties):
+        x = rossi.x.drop(columns="wexp").to_numpy(dtype=float)
+        strata = {key: np.flatnonzero(rossi.x["wexp"] == key) for key in (0, 1)}
+        opt = _StratifiedCoxPHOptimizer(x, rossi.y["arrest"], rossi.y["week"], np.full(x.shape[1], 2.0), ties, strata)
+
+        def grad(w):
+            opt.update(w)
+            return opt.gradient
+
+        coef = np.random.default_rng(9).standard_normal(x.shape[1])
+        assert check_grad(opt.nlog_likelihood, grad, coef) == pytest.approx(0.0, abs=1e-4)
+
+    @pytest.mark.parametrize("ties", ["breslow", "efron"])
+    def test_penalty_is_counted_once(self, rossi, ties):
+        # Two identical strata double the log-likelihood, hence doubling alpha must not change coefficients.
+        x = rossi.x.to_numpy(dtype=float)
+        expected = CoxPHSurvivalAnalysis(alpha=5.0, ties=ties).fit(x, rossi.y)
+
+        x_twice = np.column_stack([np.repeat([0, 1], x.shape[0]), np.vstack([x, x])])
+        y_twice = np.concatenate([rossi.y, rossi.y])
+        actual = CoxPHSurvivalAnalysis(alpha=10.0, ties=ties, strata=0).fit(x_twice, y_twice)
+
+        assert_array_almost_equal(actual.coef_, expected.coef_)
+
+    def test_refit_without_strata(self, rossi):
+        expected = CoxPHSurvivalAnalysis().fit(rossi.x, rossi.y)
+
+        cph = CoxPHSurvivalAnalysis(strata="wexp").fit(rossi.x, rossi.y)
+        cph.set_params(strata=None).fit(rossi.x, rossi.y)
+
+        assert_array_almost_equal(cph.coef_, expected.coef_)
+        assert_array_almost_equal(cph.cum_baseline_hazard_.y, expected.cum_baseline_hazard_.y)
+
+    def test_missing_value(self, rossi):
+        x = rossi.x.astype({"wexp": float})
+        x.loc[5, "wexp"] = np.nan
+
+        with pytest.raises(ValueError, match="strata must not contain missing values"):
+            CoxPHSurvivalAnalysis(strata="wexp").fit(x, rossi.y)
+
+    def test_unknown_column(self, rossi):
+        with pytest.raises(ValueError, match="not columns of the dataframe"):
+            CoxPHSurvivalAnalysis(strata="hospital").fit(rossi.x, rossi.y)
+
+    def test_predict_function(self, rossi, dataframe_backend):
+        x = dataframe_backend.make_frame({name: rossi.x[name].to_numpy() for name in rossi.x.columns})
+        cph = CoxPHSurvivalAnalysis(ties="efron", strata="wexp").fit(x, rossi.y)
+
+        # one sample from each stratum
+        times = np.array([10, 25, 52])
+        expected = {
+            0: [0.0378679279, 0.1479270353, 0.3248866161],
+            2: [0.0859071337, 0.2807274732, 0.8526914881],
+        }
+        assert [rossi.x["wexp"].iloc[i] for i in expected] == [0, 1]
+
+        chf = cph.predict_cumulative_hazard_function(x)
+        surv = cph.predict_survival_function(x)
+        assert len(chf) == len(surv) == x.shape[0]
+        assert all(isinstance(fn, StepFunction) for fn in [*chf, *surv])
+        for i, cum_hazard in expected.items():
+            assert_array_almost_equal(chf[i](times), cum_hazard)
+            assert_array_almost_equal(surv[i](times), np.exp(-np.array(cum_hazard)))
+
+    def test_predict_function_array(self):
+        x, y = make_two_strata()
+        cph = CoxPHSurvivalAnalysis(alpha=1.0, strata=0).fit(x, y)
+
+        surv = cph.predict_survival_function(x, return_array=True)
+        chf = cph.predict_cumulative_hazard_function(x, return_array=True)
+
+        # columns are 1, 2, 3 (second stratum), and 8, 10, 12 (first stratum)
+        assert surv.shape == chf.shape == (6, 6)
+        # nobody died before time 8 in the first stratum
+        assert_array_almost_equal(surv[:3, :3], np.ones((3, 3)))
+        assert_array_almost_equal(chf[:3, :3], np.zeros((3, 3)))
+        # follow-up of the second stratum ends at time 3
+        assert np.isnan(surv[3:, 3:]).all()
+        assert np.isnan(chf[3:, 3:]).all()
+
+        fns = cph.predict_survival_function(x)
+        for i in range(3):
+            assert_array_almost_equal(surv[i, 3:], fns[i]([8, 10, 12]))
+            assert_array_almost_equal(surv[3 + i, :3], fns[3 + i]([1, 2, 3]))
+        observed = ~np.isnan(surv)
+        assert_array_almost_equal(surv[observed], np.exp(-chf[observed]))
+
+    def test_predict_function_outside_of_stratum(self):
+        x, y = make_two_strata()
+        fns = CoxPHSurvivalAnalysis(alpha=1.0, strata=0).fit(x, y).predict_survival_function(x)
+
+        with pytest.raises(ValueError, match="x must be within"):
+            fns[3](8)
+
+    def test_integrated_brier_score(self):
+        x, y = make_two_strata()
+        cph = CoxPHSurvivalAnalysis(alpha=1.0, strata=0).fit(x, y)
+        surv = cph.predict_survival_function(x, return_array=True)
+        times = np.array([1, 2, 3, 8, 10, 12])
+
+        with pytest.raises(ValueError, match="contains NaN"):
+            integrated_brier_score(y, y, surv[:, :-1], times[:-1])
+
+        end = min(t[-1] for t in cph.unique_times_.values())
+        keep = times <= end
+        assert 0 < integrated_brier_score(y, y, surv[:, keep], times[keep]) < 1
+
+    @pytest.mark.parametrize("fname", ["predict_cumulative_hazard_function", "predict_survival_function"])
+    @pytest.mark.parametrize("return_array", [False, True])
+    def test_predict_function_unknown_stratum(self, fname, return_array):
+        x, y = make_two_strata()
+        cph = CoxPHSurvivalAnalysis(alpha=1.0, strata=0).fit(x, y)
+
+        with pytest.raises(ValueError, match="not seen during fit"):
+            getattr(cph, fname)([[2, 1.0]], return_array=return_array)
+
+    def test_single_stratum(self, rossi):
+        # a constant strata column must give the same result as a model without strata
+        x = rossi.x.to_numpy(dtype=float)
+        expected = CoxPHSurvivalAnalysis(alpha=0.5).fit(x, rossi.y)
+
+        x_strata = np.column_stack([np.zeros(x.shape[0]), x])
+        actual = CoxPHSurvivalAnalysis(alpha=0.5, strata=0).fit(x_strata, rossi.y)
+
+        assert_array_almost_equal(actual.coef_, expected.coef_)
+        assert_array_almost_equal(
+            actual.predict_survival_function(x_strata, return_array=True),
+            expected.predict_survival_function(x, return_array=True),
+        )
