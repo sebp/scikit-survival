@@ -1151,22 +1151,24 @@ def make_two_strata():
 
 
 class TestStratifiedCoxPH:
-    """Expected values have been computed with lifelines 0.30.3, which uses Efron's method for ties."""
+    """Expected values have been computed with version 3.8-12 of the survival package in R."""
 
+    # fit <- coxph(Surv(week, arrest) ~ fin + age + race + mar + paro + prio + strata(wexp), data=rossi, ties="efron")
     coef_wexp = {
-        "fin": -0.3801540987,
-        "age": -0.0582134791,
-        "race": 0.3065694493,
-        "mar": -0.4538716297,
-        "paro": -0.0827389105,
-        "prio": 0.0907436423,
+        "fin": -0.3801540988,
+        "age": -0.0582134796,
+        "race": 0.3065694494,
+        "mar": -0.4538716286,
+        "paro": -0.0827389108,
+        "prio": 0.0907436422,
     }
+    # coxph(Surv(week, arrest) ~ fin + age + race + paro + prio + strata(wexp, mar), data=rossi, ties="efron")
     coef_wexp_mar = {
-        "fin": -0.3737226659,
-        "age": -0.0554494684,
-        "race": 0.3369681706,
-        "paro": -0.0397524952,
-        "prio": 0.0933982472,
+        "fin": -0.3737226661,
+        "age": -0.0554494688,
+        "race": 0.3369681707,
+        "paro": -0.0397524954,
+        "prio": 0.0933982471,
     }
 
     @pytest.mark.parametrize(
@@ -1197,13 +1199,29 @@ class TestStratifiedCoxPH:
         assert set(cph.unique_times_) == {"yes", "no"}
         assert cph.predict(x).shape == (x.shape[0],)
 
+    @pytest.mark.parametrize(
+        "ties,expected",
+        [
+            ("breslow", [-0.3643432267, -0.0583338451, 0.2809553028, -0.3975236565, -0.0799485784, 0.0899078491]),
+            ("efron", [-0.3648085562, -0.0585575024, 0.2827622395, -0.3995208864, -0.0799743945, 0.0903209139]),
+        ],
+    )
+    def test_fit_ridge(self, rossi, ties, expected):
+        # coxph(Surv(week, arrest) ~ ridge(fin, age, race, mar, paro, prio, theta=1, scale=FALSE) + strata(wexp),
+        #     data=rossi, ties=ties)
+        cph = CoxPHSurvivalAnalysis(alpha=1.0, ties=ties, strata="wexp").fit(rossi.x, rossi.y)
+
+        assert_array_almost_equal(cph.coef_, expected)
+
     def test_baseline(self, rossi):
+        # newdata <- data.frame(fin=0, age=0, race=0, mar=0, paro=0, prio=0, wexp=0:1)
+        # summary(survfit(fit, newdata=newdata, ctype=1), times=c(1, 10, 25, 52))$cumhaz
         cph = CoxPHSurvivalAnalysis(ties="efron", strata="wexp").fit(rossi.x, rossi.y)
 
         times = [1, 10, 25, 52]
         expected = {
-            0: [0.0120618881, 0.1110307283, 0.4337297385, 0.9525844057],
-            1: [0.0, 0.0866948547, 0.2833015891, 0.8605101982],
+            0: [0.0120618882, 0.1110307295, 0.4337297431, 0.9525844158],
+            1: [0.0, 0.0866948557, 0.2833015924, 0.8605102084],
         }
         assert set(cph.cum_baseline_hazard_) == set(expected)
         for key, cum_hazard in expected.items():
@@ -1263,10 +1281,12 @@ class TestStratifiedCoxPH:
         cph = CoxPHSurvivalAnalysis(ties="efron", strata="wexp").fit(x, rossi.y)
 
         # one sample from each stratum
+        # summary(survfit(fit, newdata=rossi[1, ], ctype=1), times=c(10, 25, 52))$cumhaz
+        # summary(survfit(fit, newdata=rossi[3, ], ctype=1), times=c(10, 25, 52))$cumhaz
         times = np.array([10, 25, 52])
         expected = {
-            0: [0.0378679279, 0.1479270353, 0.3248866161],
-            2: [0.0859071337, 0.2807274732, 0.8526914881],
+            0: [0.0378679278, 0.1479270349, 0.3248866152],
+            2: [0.0859071339, 0.2807274737, 0.8526914897],
         }
         assert [rossi.x["wexp"].iloc[i] for i in expected] == [0, 1]
 
