@@ -33,14 +33,18 @@ class CoxPH(SurvivalLossFunction):
 
     # pylint: disable=no-self-use
 
-    def __call__(self, y_true, raw_prediction, sample_weight=None):  # pylint: disable=unused-argument
-        """Compute the partial likelihood of prediction ``y_pred`` and ``y``."""
-        # TODO add support for sample weights
-        return coxph_loss(y_true["event"].astype(np.uint8), y_true["time"], raw_prediction.ravel())
+    def __call__(self, y_true, raw_prediction, sample_weight=None):
+        """Compute the negative Cox partial log-likelihood with case weights."""
+        prediction = raw_prediction.ravel()
+        if sample_weight is None:
+            sample_weight = np.ones_like(prediction)
+        return coxph_loss(y_true["event"].astype(np.uint8), y_true["time"], prediction, sample_weight)
 
     def gradient(self, y_true, raw_prediction, sample_weight=None, **kwargs):  # pylint: disable=unused-argument
         """
-        Negative gradient of partial likelihood.
+        Negative gradient of partial likelihood per unit of case weight.
+
+        The base learner applies the case weights when fitting to the gradient.
 
         Parameters
         ----------
@@ -54,10 +58,10 @@ class CoxPH(SurvivalLossFunction):
         ndarray
             The gradient.
         """
-        ret = coxph_negative_gradient(y_true["event"].astype(np.uint8), y_true["time"], raw_prediction.ravel())
-        if sample_weight is not None:
-            ret *= sample_weight
-        return ret
+        prediction = raw_prediction.ravel()
+        if sample_weight is None:
+            sample_weight = np.ones_like(prediction)
+        return coxph_negative_gradient(y_true["event"].astype(np.uint8), y_true["time"], prediction, sample_weight)
 
     def update_terminal_regions(
         self, tree, X, y, residual, raw_predictions, sample_weight, sample_mask, learning_rate=0.1, k=0
