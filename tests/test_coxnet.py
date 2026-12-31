@@ -2175,3 +2175,29 @@ def test_pipeline_predict(breast_cancer, func):
     for s1, s2 in zip(tree_pred, pipe_pred):
         assert_array_almost_equal(s1.x, s2.x)
         assert_array_almost_equal(s1.y, s2.y)
+
+
+@pytest.mark.parametrize("time_dtype", [np.uint8, np.uint64])
+def test_fit_unsigned_time_matches_signed(make_survival_array, time_dtype):
+    rng = np.random.default_rng(0)
+    n_samples = 100
+    X = rng.standard_normal((n_samples, 4))
+    event = rng.random(n_samples) < 0.7
+    event[0] = True
+    risk = X[:, 0] - 0.5 * X[:, 1]
+    time = np.round(-np.log(rng.random(n_samples)) * np.exp(risk) * 5).astype(int)
+    time = np.maximum(time, 0)
+    time[0] = 0
+
+    y_signed = make_survival_array(event, time, np.int64)
+    y_unsigned = make_survival_array(event, time, time_dtype)
+
+    est_signed = CoxnetSurvivalAnalysis(n_alphas=5, alpha_min_ratio=0.01, l1_ratio=1.0, fit_baseline_model=True).fit(
+        X, y_signed
+    )
+    est_unsigned = CoxnetSurvivalAnalysis(n_alphas=5, alpha_min_ratio=0.01, l1_ratio=1.0, fit_baseline_model=True).fit(
+        X, y_unsigned
+    )
+
+    assert_array_almost_equal(est_signed.coef_, est_unsigned.coef_)
+    assert_array_almost_equal(est_signed.predict(X), est_unsigned.predict(X))

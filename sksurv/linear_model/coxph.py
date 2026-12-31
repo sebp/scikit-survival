@@ -32,7 +32,7 @@ from .._docstrings import append_cumulative_hazard_example, append_survival_func
 from ..base import SurvivalAnalysisMixin
 from ..functions import StepFunction
 from ..nonparametric import _compute_counts
-from ..util import check_array_survival
+from ..util import _argsort_descending, check_array_survival
 
 __all__ = ["CoxPHSurvivalAnalysis"]
 
@@ -171,7 +171,7 @@ class _CoxPHOptimizer:
 
     def __init__(self, X, event, time, alpha, ties):
         # sort descending
-        o = np.argsort(-time, kind="mergesort")
+        o = _argsort_descending(time)
         self.x = X[o, :]
         self.event = event[o]
         self.time = time[o]

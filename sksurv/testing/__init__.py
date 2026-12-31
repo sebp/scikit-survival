@@ -18,6 +18,7 @@ from sksurv.testing._common import (
     assert_survival_function_properties,
     check_module_minimum_version,
     get_pandas_infer_string_context,
+    make_survival_estimator_constructors,
 )
 
 __all__ = [
@@ -28,4 +29,5 @@ __all__ = [
     "assert_survival_function_properties",
     "check_module_minimum_version",
     "get_pandas_infer_string_context",
+    "make_survival_estimator_constructors",
 ]

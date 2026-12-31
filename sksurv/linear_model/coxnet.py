@@ -32,7 +32,7 @@ from sklearn.utils.validation import (
 
 from .._dataframe import ensure_eager_dataframe
 from ..base import SurvivalAnalysisMixin
-from ..util import check_array_survival
+from ..util import _argsort_descending, check_array_survival
 from ._coxnet import call_fit_coxnet
 from .coxph import BreslowEstimator
 
@@ -207,7 +207,7 @@ class CoxnetSurvivalAnalysis(BaseEstimator, SurvivalAnalysisMixin):
 
     def _pre_fit(self, X, y):
         X = validate_data(self, ensure_eager_dataframe(X), ensure_min_samples=2, dtype=np.float64, copy=self.copy_X)
-        event, time = check_array_survival(X, y)
+        event, time = check_array_survival(X, y, dtype=np.float64)
         # center feature matrix
         X_offset = np.average(X, axis=0)
         X -= X_offset
@@ -217,10 +217,10 @@ class CoxnetSurvivalAnalysis(BaseEstimator, SurvivalAnalysisMixin):
             X_scale = np.ones(X.shape[1], dtype=X.dtype)
 
         # sort descending
-        o = np.argsort(-time, kind="mergesort")
+        o = _argsort_descending(time)
         X = np.asfortranarray(X[o, :])
         event_num = event[o].astype(np.uint8)
-        time = time[o].astype(np.float64)
+        time = time[o]
         return X, event_num, time, X_offset, X_scale
 
     def _check_penalty_factor(self, n_features):

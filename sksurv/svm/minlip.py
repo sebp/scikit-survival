@@ -577,7 +577,7 @@ class MinlipSurvivalAnalysis(BaseEstimator, SurvivalAnalysisMixin):
         """
         self._validate_params()
         X = validate_data(self, ensure_eager_dataframe(X), ensure_min_samples=2)
-        event, time = check_array_survival(X, y)
+        event, time = check_array_survival(X, y, dtype=np.float64)
         self._fit(X, event, time)
 
         return self
