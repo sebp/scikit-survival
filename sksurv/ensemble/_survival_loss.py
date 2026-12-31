@@ -141,10 +141,11 @@ class IPCWLeastSquaresError(SurvivalLossFunction):
 
     def __call__(self, y_true, raw_prediction, sample_weight=None):
         sample_weight = ipc_weights(y_true["event"], y_true["time"])
-        return 1.0 / sample_weight.sum() * np.sum(sample_weight * ((y_true["time"] - raw_prediction.ravel()) ** 2.0))
+        residuals = self.gradient(y_true, raw_prediction)
+        return 1.0 / sample_weight.sum() * np.sum(sample_weight * residuals**2.0)
 
     def gradient(self, y_true, raw_prediction, **kwargs):  # pylint: disable=unused-argument
-        return y_true["time"] - raw_prediction.ravel()
+        return np.log(y_true["time"]) - raw_prediction.ravel()
 
     def update_terminal_regions(self, tree, X, y, residual, y_pred, sample_weight, sample_mask, learning_rate=0.1, k=0):
         y_pred[:, k] += learning_rate * tree.predict(X).ravel()
