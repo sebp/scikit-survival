@@ -360,7 +360,8 @@ class _CoxPHOptimizer:
     def _nll_breslow(self, linear_predictor):
         n_samples = linear_predictor.shape[0]
 
-        # the risk set at a unique time is the prefix of descending-time samples
+        # Running log-sum-exp of linear predictor at each unique time.
+        # The risk set at a unique time is the prefix of descending-time samples.
         log_risk_set = np.logaddexp.accumulate(linear_predictor)[self._group_ends]
 
         group_has_events = self._events_per_group > 0
@@ -374,19 +375,28 @@ class _CoxPHOptimizer:
         ties = self._ties
         group_has_events = ties.group_has_events
 
+        # log S_t: running log-sum-exp of linear predictor at each unique time.
+        # The risk set at a unique time is the prefix of descending-time samples.
         log_risk_set = np.logaddexp.accumulate(linear_predictor)[ties.group_ends]
-        # D_t: sum of risk scores over the tied events at each unique time
+        # log D_t: log-sum-exp of linear predictor over the tied events of each unique-time group,
+        # `-inf` for groups without events, filtered below.
         log_tied_event_risk = np.logaddexp.reduceat(np.where(self.event, linear_predictor, -np.inf), ties.group_starts)
 
-        # D_t <= S_t, so the ratio is at most 1 up to rounding
-        log_event_ratio = np.clip(
-            log_tied_event_risk[group_has_events] - log_risk_set[group_has_events],
-            -np.inf,
-            0.0,
+        # r_t = D_t / S_t: D_t <= S_t, so the ratio is at most 1 up to rounding
+        # clip to guard against slight numerical differences in `accumulate` vs `reduceat` above,
+        # so that the `log1p` argument stays in `(-1, 0]`.
+        tied_event_risk_set_share = np.exp(
+            np.clip(
+                log_tied_event_risk[group_has_events] - log_risk_set[group_has_events],
+                -np.inf,
+                0.0,
+            )
         )
 
+        # d_t * log S_t + Σ_{k=0}^{d_t-1} log(1 - (k/d_t) * r_t)
+        # equivalent to log ∏_{k=0}^{d_t-1}(S_t - (k/d_t) * D_t)
         log_denominator = np.repeat(log_risk_set[group_has_events], ties.tie_counts)
-        log_denominator += np.log1p(-ties.efron_fraction * np.exp(np.repeat(log_event_ratio, ties.tie_counts)))
+        log_denominator += np.log1p(-ties.efron_fraction * np.repeat(tied_event_risk_set_share, ties.tie_counts))
 
         return (log_denominator.sum() - linear_predictor[self.event].sum()) / n_samples
 
@@ -455,45 +465,60 @@ class _CoxPHOptimizer:
         risk_scores = _rescaled_risk_scores(linear_predictor)
         efron_fraction = ties.efron_fraction.astype(risk_scores.dtype, copy=False)
 
+        # S_t: running sum of risk scores at each unique time
+        # Σ_{k : t_k ≥ t} exp(x_k * w)
         risk_set_sum = np.cumsum(risk_scores)[ties.group_ends]
         risk_scores_x = risk_scores[:, np.newaxis] * x
+        # Sx_t = Σ_{k : t_k ≥ t} exp(x_k * w) * x_k
         risk_set_x_sum = np.cumsum(risk_scores_x, axis=0)[ties.group_ends]
         risk_scores_events = risk_scores[self.event]
         risk_scores_x_events = risk_scores_x[self.event]
+        # D_t: sum of risk scores of the events occurring at unique time t
+        # (one value per group with at least one event)
         tied_event_risk_sum = np.add.reduceat(risk_scores_events, ties.event_block_starts)
+        # Dx_t = Σ_{k : t_k = t ∧ δ_k = 1} exp(x_k * w) * x_k
         tied_event_risk_x_sum = np.add.reduceat(risk_scores_x_events, ties.event_block_starts, axis=0)
 
+        # w_{t,j} = S_t - (j / d_t) * D_t: j-th term of denominator of Efron's partial likelihood
+        # j = 0, …, d_t - 1
         efron_denominator = np.repeat(risk_set_sum[group_has_events], tie_counts)
         efron_denominator -= efron_fraction * np.repeat(tied_event_risk_sum, tie_counts)
 
+        # sum over values within each event group:
+        # Σ_j 1/w_{t,j} and Σ_j (j/d_t)/w_{t,j}
         sum_inverse_denominator = np.add.reduceat(1.0 / efron_denominator, ties.event_block_starts)
         sum_fraction_over_denominator = np.add.reduceat(efron_fraction / efron_denominator, ties.event_block_starts)
 
         event_covariates = x[self.event]
+        # for each event time t:
+        # Σ_{j=0}^{d_t-1} (1 / w_{t,j}) * Sx_t - Σ_{j=0}^{d_t-1} (1 / w_{t,j}) * (j / d_t) * Dx_t
         gradient_term_by_event_group = (
             sum_inverse_denominator[:, np.newaxis] * risk_set_x_sum[group_has_events]
             - sum_fraction_over_denominator[:, np.newaxis] * tied_event_risk_x_sum
         )
         gradient = (gradient_term_by_event_group.sum(axis=0) - event_covariates.sum(axis=0)) * inv_n_samples
 
+        # for the j-th Efron fractional sub-term of event-time group t:
+        # M_{t,j} = (1 / w_{t,j}) * Sx_t - (1 / w_{t,j}) * (j / d_t) * Dx_t
         mean_covariate_by_event_term = np.repeat(risk_set_x_sum[group_has_events], tie_counts, axis=0)
         mean_covariate_by_event_term -= efron_fraction[:, np.newaxis] * np.repeat(
             tied_event_risk_x_sum, tie_counts, axis=0
         )
         mean_covariate_by_event_term /= efron_denominator[:, np.newaxis]
+        # sum over event-time/sub-term rows, result at entry [p,q] = Σ_t Σ_{j=0}^{d_t-1} [M_{t,j,p} * M_{t,j,q}]
         mean_covariate_outer_sum = mean_covariate_by_event_term.T @ mean_covariate_by_event_term
 
-        # Σ_t Σ_j (1 / D_tj) S_xx_t, distributed to samples via the same
-        # cumulative-weight trick as Breslow; S_xx_t is the risk-set sum of
-        # exp(eta_k) x_k x_k^T at unique time t.
+        # term for risk-set sum with entry [p,q]
+        # = Σ_t Σ_{j=0}^{d_t-1} Σ_{k : t_k ≥ t} (1 / w_{t,j}) * exp(x_k * w) * x_{k,p} * x_{k,q}
         inverse_denominator_by_group = np.zeros_like(risk_set_sum)
         inverse_denominator_by_group[group_has_events] = sum_inverse_denominator
         cumulative_inverse_denominator_by_group = np.cumsum(inverse_denominator_by_group[::-1])[::-1]
         inverse_denominator_weight = np.repeat(cumulative_inverse_denominator_by_group, ties.group_sizes)
         hessian_risk_set_term = (x * (risk_scores * inverse_denominator_weight)[:, np.newaxis]).T @ x
 
-        # Σ_t Σ_j (j / (d_t D_tj)) D_xx_t over tied events only; D_xx_t is the
-        # tied-event sum of exp(eta_e) x_e x_e^T at unique time t.
+        # term for tied-event sum with entry [p,q]
+        # = Σ_t Σ_{j=0}^{d_t-1} Σ_{k : t_k = t ∧ δ_k = 1}
+        #   (1 / w_{t,j}) * (j / d_t) * exp(x_k * w) * x_{k,p} * x_{k,q}
         fraction_weight_by_event = np.repeat(sum_fraction_over_denominator, tie_counts)
         hessian_event_term = (
             event_covariates * (risk_scores_events * fraction_weight_by_event)[:, np.newaxis]
