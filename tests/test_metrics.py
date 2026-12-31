@@ -1106,6 +1106,21 @@ def test_brier_score_int_dtype():
     assert_array_almost_equal(bs_float, bs_int)
 
 
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32, np.uint64])
+def test_cumulative_dynamic_auc_unsigned_estimate(dtype):
+    y = Surv.from_arrays([True] * 4, [1, 2, 3, 4])
+    estimate = np.array([1, 1, 0, 0], dtype=dtype)
+
+    auc, mean_auc = cumulative_dynamic_auc(y, y, estimate, times=[2])
+    assert_array_almost_equal(auc, [1.0])
+    assert mean_auc == pytest.approx(1.0)
+
+    estimate_2d = np.column_stack([estimate, estimate])
+    auc_2d, mean_auc_2d = cumulative_dynamic_auc(y, y, estimate_2d, times=[2.0, 2.5])
+    assert_array_almost_equal(auc_2d, [1.0, 1.0])
+    assert mean_auc_2d == pytest.approx(1.0)
+
+
 def test_ibs_nottingham_1(nottingham_prognostic_index):
     times = np.linspace(365, 1825, 5)  # t=1..5 years
     preds, y = nottingham_prognostic_index(times)

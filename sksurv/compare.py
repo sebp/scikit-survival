@@ -21,7 +21,7 @@ import pandas as pd
 from scipy import stats
 from sklearn.utils.validation import check_array
 
-from .util import check_array_survival
+from .util import _argsort_descending, check_array_survival
 
 __all__ = ["compare_survival"]
 
@@ -89,7 +89,7 @@ def compare_survival(y, group_indicator, return_stats=False):
         raise ValueError("At least two groups must be specified, but only one was provided.")
 
     # sort descending
-    o = np.argsort(-time, kind="mergesort")
+    o = _argsort_descending(time)
     x = group_indicator[o]
     event = event[o]
     time = time[o]

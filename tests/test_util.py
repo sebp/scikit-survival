@@ -7,7 +7,13 @@ import polars as pl
 import pytest
 
 from sksurv.testing import FixtureParameterFactory
-from sksurv.util import Surv, _PropertyAvailableIfDescriptor, property_available_if
+from sksurv.util import (
+    Surv,
+    _argsort_descending,
+    _PropertyAvailableIfDescriptor,
+    check_array_survival,
+    property_available_if,
+)
 
 
 class SurvCases(FixtureParameterFactory):
@@ -292,3 +298,34 @@ def test_cond_avail_property():
     test_obj.avail = True
     with pytest.raises(AttributeError, match="has no getter"):
         _ = test_obj.no_prop
+
+
+@pytest.mark.parametrize("dtype", [np.int64, float, np.uint8, np.uint16, np.uint32, np.uint64])
+def test_argsort_descending_handles_unsigned_and_signed(dtype):
+    values = np.array([1, 0, 3, 2, 0], dtype=dtype)
+    expected = np.array([3, 2, 1, 0, 0], dtype=dtype)
+
+    order = _argsort_descending(values)
+    assert_array_equal(order, [2, 3, 0, 1, 4])
+    assert_array_equal(values[order], expected)
+
+    values_2d = np.column_stack([values, values[::-1]])
+    order_2d = _argsort_descending(values_2d, axis=0)
+    sorted_2d = np.take_along_axis(values_2d, order_2d, axis=0)
+    assert_array_equal(sorted_2d, np.column_stack([expected, expected]))
+
+
+@pytest.mark.parametrize("time_dtype", [np.int64, np.uint8])
+def test_check_array_survival_dtype(make_survival_array, time_dtype):
+    X = np.zeros((3, 2))
+    y = make_survival_array([True, False, True], [0, 1, 2], time_dtype)
+
+    event, time = check_array_survival(X, y)
+    assert event.dtype == np.bool_
+    assert time.dtype == time_dtype
+    assert_array_equal(time, [0, 1, 2])
+
+    event_cast, time_cast = check_array_survival(X, y, dtype=np.float64)
+    assert event_cast.dtype == np.bool_
+    assert time_cast.dtype == np.float64
+    assert_array_equal(time_cast, [0.0, 1.0, 2.0])

@@ -465,3 +465,24 @@ class LogRankFailureCases(FixtureParameterFactory):
 def test_compare_survival_failures(inputs, excepted_error):
     with excepted_error:
         compare_survival(*inputs)
+
+
+@pytest.mark.parametrize("time_dtype", [np.uint8, np.uint64])
+def test_compare_survival_unsigned_time_matches_signed(make_survival_array, time_dtype):
+    event = [True, False, True, True, False]
+    time = [0, 1, 2, 3, 4]
+    groups = np.array([0, 1, 0, 1, 0])
+
+    y_float = make_survival_array(event, time, float)
+    y_signed = make_survival_array(event, time, np.int64)
+    y_unsigned = make_survival_array(event, time, time_dtype)
+
+    expected = compare_survival(y_float, groups, return_stats=True)
+    for actual in (
+        compare_survival(y_signed, groups, return_stats=True),
+        compare_survival(y_unsigned, groups, return_stats=True),
+    ):
+        assert actual[0] == pytest.approx(expected[0])
+        assert actual[1] == pytest.approx(expected[1])
+        assert_frame_equal(actual[2], expected[2])
+        assert_almost_equal(actual[3], expected[3])

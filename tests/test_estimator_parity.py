@@ -14,42 +14,8 @@ import pytest
 import sksurv.datasets as sdata
 from sksurv.metrics import concordance_index_censored
 from sksurv.preprocessing import OneHotEncoder
-from sksurv.testing import all_survival_estimators
+from sksurv.testing import make_survival_estimator_constructors
 from sksurv.testing._dataframe import COMPARISON_OUTPUT_TYPES
-
-
-def _make_survival_estimator_constructors():
-    def _make_constructor(estimator_cls):
-        def _ctor():
-            estimator = estimator_cls()
-            params = estimator.get_params()
-
-            if "random_state" in params:
-                estimator.set_params(random_state=0xF1)
-            if "n_estimators" in params:
-                estimator.set_params(n_estimators=5)
-
-            name = estimator_cls.__name__
-            match name:
-                case "CoxnetSurvivalAnalysis":
-                    estimator.set_params(n_alphas=5, fit_baseline_model=True)
-                case "IPCRidge":
-                    estimator.set_params(alpha=1.0)
-                case "NaiveSurvivalSVM":
-                    estimator.set_params(max_iter=1000, tol=1e-6)
-                case "FastSurvivalSVM" | "FastKernelSurvivalSVM":
-                    estimator.set_params(max_iter=100, tol=1e-6)
-                case "MinlipSurvivalAnalysis" | "HingeLossSurvivalSVM":
-                    estimator.set_params(solver="clarabel")
-
-            return estimator
-
-        return _ctor
-
-    return [
-        (estimator_cls.__name__, _make_constructor(estimator_cls))
-        for estimator_cls in sorted(all_survival_estimators(), key=lambda cls: cls.__name__)
-    ]
 
 
 @pytest.fixture(scope="module", params=COMPARISON_OUTPUT_TYPES)
@@ -78,7 +44,7 @@ def _assert_step_functions_equal(functions_pd, functions_other):
 
 
 class TestSurvivalEstimatorParity:
-    ESTIMATORS = _make_survival_estimator_constructors()
+    ESTIMATORS = make_survival_estimator_constructors()
 
     @staticmethod
     @pytest.mark.filterwarnings("ignore:NaiveSurvivalSVM is deprecated.*:DeprecationWarning")

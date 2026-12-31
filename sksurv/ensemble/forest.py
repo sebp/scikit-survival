@@ -133,7 +133,7 @@ class _BaseSurvivalForest(BaseForest, metaclass=ABCMeta):
             ensure_min_samples=2,
             ensure_all_finite=False,
         )
-        event, time = check_array_survival(X, y)
+        event, time = check_array_survival(X, y, dtype=np.float64)
         if sample_weight is not None:
             sample_weight = _check_sample_weight(sample_weight, X)
         self._sample_weight = sample_weight
@@ -147,7 +147,6 @@ class _BaseSurvivalForest(BaseForest, metaclass=ABCMeta):
         )
 
         self._n_samples, self.n_features_in_ = X.shape
-        time = time.astype(np.float64)
         self.unique_times_, self.is_event_time_ = get_unique_times(time, event)
         self.n_outputs_ = self.unique_times_.shape[0]
 

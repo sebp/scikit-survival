@@ -72,6 +72,18 @@ def fake_data():
 
 
 @pytest.fixture()
+def make_survival_array():
+    def _make(event, time, time_dtype):
+        time = np.asarray(time, dtype=time_dtype)
+        y = np.empty(time.shape[0], dtype=[("event", bool), ("time", time_dtype)])
+        y["event"] = np.asarray(event, dtype=bool)
+        y["time"] = time
+        return y
+
+    return _make
+
+
+@pytest.fixture()
 def breast_cancer():
     X_str, y = load_breast_cancer()
     X_num = encode_categorical(X_str)
