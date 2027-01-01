@@ -330,6 +330,12 @@ class _CoxPHOptimizer:
         else:
             self._ties = _EfronTies.from_sorted_survival_data(self.time, self.event)
 
+    def _linear_predictor(self, w, offset=0):
+        linear_predictor = offset + np.dot(self.x, w)
+        if not np.isfinite(linear_predictor).all():  # pragma: no cover
+            raise ValueError("linear predictor contains non-finite values")
+        return linear_predictor
+
     def nlog_likelihood(self, w):
         """
         Compute negative partial log-likelihood.
@@ -345,9 +351,7 @@ class _CoxPHOptimizer:
             Average negative partial log-likelihood.
         """
         n_samples = self.x.shape[0]
-        linear_predictor = np.dot(self.x, w)
-        if not np.isfinite(linear_predictor).all():
-            raise ValueError("linear predictor contains non-finite values")
+        linear_predictor = self._linear_predictor(w)
 
         if self._is_breslow:
             loss = self._nll_breslow(linear_predictor)
@@ -405,9 +409,7 @@ class _CoxPHOptimizer:
 
         # inputs are sorted by time in descending order
         x = self.x
-        linear_predictor = offset + np.dot(x, w)
-        if not np.isfinite(linear_predictor).all():
-            raise ValueError("linear predictor contains non-finite values")
+        linear_predictor = self._linear_predictor(w, offset)
 
         if self._is_breslow:
             gradient, hessian = self._update_breslow(x, linear_predictor)
