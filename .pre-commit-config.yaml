@@ -26,7 +26,7 @@ repos:
     -   id: rst-directive-colons
     -   id: rst-inline-touching-normal
 -   repo: https://github.com/python-jsonschema/check-jsonschema
-    rev: a76b92851fc9eede9f9bc4073eb55202f34eb0df  # 0.39.0
+    rev: 5cd68003238a7d47422b94d96a5fa492667cc92c  # 0.40.0
     hooks:
     -   id: check-dependabot
     -   id: check-github-workflows
@@ -39,10 +39,10 @@ repos:
     -   id: forbid-tabs
         types: [python]
 -   repo: https://github.com/psf/black-pre-commit-mirror
-    rev: a5439e9af2ff9371297bb1a76a01b8ad17989b88  # 26.10.1
+    rev: 0982bca89b7560234c1b1ff8f3144ef4165c232c  # 26.12.0
     hooks:
     -   id: black-jupyter
 -   repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10  # v0.17.6
+    rev: 580f4ecf88124e8226fb96231fe92f115d14b339  # v0.17.8
     hooks:
     -   id: ruff-check
