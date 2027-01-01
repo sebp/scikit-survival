@@ -130,8 +130,8 @@ def _reference_efron(x, event, time, w, shift=False, alpha=None):
     return nll, gradient, hessian
 
 
-@pytest.fixture(params=["predict_cumulative_hazard_function", "predict_survival_function"])
-def rossi_predict_fn_result(request):
+@pytest.fixture()
+def rossie_data_true_unique_times():
     expected_x = np.array(
         [
             1,
@@ -185,7 +185,11 @@ def rossi_predict_fn_result(request):
             52,
         ]
     )
+    return expected_x
 
+
+@pytest.fixture(params=["predict_cumulative_hazard_function", "predict_survival_function"])
+def rossi_predict_fn_result(request, rossie_data_true_unique_times):
     if request.param == "predict_cumulative_hazard_function":
         expected_y = np.array(
             [
@@ -707,7 +711,7 @@ def rossi_predict_fn_result(request):
             ]
         )
 
-    return request.param, expected_x, expected_y
+    return request.param, rossie_data_true_unique_times, expected_y
 
 
 def assert_increasing(x):
@@ -1262,64 +1266,11 @@ class TestCoxPH:
             cph.fit(rossi.x.to_numpy(), rossi.y)
 
     @staticmethod
-    def test_cum_baseline_hazard(rossi):
+    def test_cum_baseline_hazard(rossi, rossie_data_true_unique_times):
         cph = CoxPHSurvivalAnalysis()
         cph.fit(rossi.x.to_numpy(), rossi.y)
 
-        expected_x = np.array(
-            [
-                1,
-                2,
-                3,
-                4,
-                5,
-                6,
-                7,
-                8,
-                9,
-                10,
-                11,
-                12,
-                13,
-                14,
-                15,
-                16,
-                17,
-                18,
-                19,
-                20,
-                21,
-                22,
-                23,
-                24,
-                25,
-                26,
-                27,
-                28,
-                30,
-                31,
-                32,
-                33,
-                34,
-                35,
-                36,
-                37,
-                38,
-                39,
-                40,
-                42,
-                43,
-                44,
-                45,
-                46,
-                47,
-                48,
-                49,
-                50,
-                52,
-            ]
-        )
-        assert_array_almost_equal(cph.cum_baseline_hazard_.x, expected_x)
+        assert_array_almost_equal(cph.cum_baseline_hazard_.x, rossie_data_true_unique_times)
 
         expected_y = np.array(
             [
@@ -1375,7 +1326,7 @@ class TestCoxPH:
             ]
         )
 
-        actual_y = [cph.cum_baseline_hazard_(v) for v in expected_x]
+        actual_y = [cph.cum_baseline_hazard_(v) for v in rossie_data_true_unique_times]
         assert_increasing(actual_y)
         assert_array_almost_equal(actual_y, expected_y)
 
