@@ -3,7 +3,7 @@
 # cython: wraparound=False
 
 cimport cython
-from libc.math cimport INFINITY, NAN, fabs, sqrt
+from libc.math cimport INFINITY, NAN, fabs, sqrt, floor
 from libc.stdlib cimport free, malloc
 from libc.string cimport memset
 
@@ -70,37 +70,37 @@ cdef class RisksetCounter:
         self.data = data
         self.sample_weight = sample_weight
 
-    cdef void update(self, const intp_t[:] samples, intp_t start, intp_t end) noexcept nogil:
+    cdef void update(self, const intp_t[:] samples, intp_t start, intp_t end, const intp_t * time_idx, bint use_suffix) noexcept nogil:
         cdef:
             intp_t i
             intp_t idx
             intp_t ti
-            float64_t time
-            float64_t event
+            intp_t j
             float64_t w = 1.0
-            const float64_t[:] unique_times = self.unique_times
-            intp_t n_times = unique_times.shape[0]
+            intp_t n_times = self.unique_times.shape[0]
             const float64_t[:, ::1] y = self.data
 
         self.reset()
 
         for i in range(start, end):
             idx = samples[i]
-            time, event = y[idx, 0], y[idx, 1]
+            ti = time_idx[idx]
 
             if self.sample_weight is not None:
                 w = self.sample_weight[idx]
 
-            # i-th sample is in all risk sets with time <= i-th time
-            ti = 0
-            while ti < n_times and unique_times[ti] < time:
-                self.n_at_risk[ti] += w
-                ti += 1
+            if not use_suffix:
+                for j in range(ti):
+                    self.n_at_risk[j] += w
 
-            if ti < n_times:  # unique_times[ti] == time
+            if ti < n_times:
                 self.n_at_risk[ti] += w
-                if event != 0.0:
+                if y[idx, 1] != 0.0:
                     self.n_events[ti] += w
+
+        if use_suffix:
+            for i in range(n_times - 2, -1, -1):
+                self.n_at_risk[i] += self.n_at_risk[i + 1]
 
     cdef inline void at(self, intp_t index, float64_t * at_risk, float64_t * events) noexcept nogil:
         if at_risk != NULL:
@@ -205,10 +205,8 @@ cdef class LogrankCriterion(Criterion):
             intp_t idx
             float64_t time
             float64_t w = 1.0
+            bint use_suffix = True
             const float64_t[::1] unique_times = self.unique_times
-
-        self.riskset_total.set_data(y, sample_weight)
-        self.riskset_total.update(sample_indices, start, end)
 
         for i in range(start, end):
             idx = sample_indices[i]
@@ -217,9 +215,12 @@ cdef class LogrankCriterion(Criterion):
 
             if sample_weight is not None:
                 w = sample_weight[idx]
-
+                if w != floor(w):
+                    use_suffix = False
             self.weighted_n_node_samples += w
 
+        self.riskset_total.set_data(y, sample_weight)
+        self.riskset_total.update(sample_indices, start, end, self.samples_time_idx, use_suffix)
         # Reset to pos=start
         self.reset()
         return 0
