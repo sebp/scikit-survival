@@ -1,7 +1,7 @@
 import warnings
 
 import numpy as np
-from numpy.testing import assert_array_almost_equal
+from numpy.testing import assert_allclose, assert_array_almost_equal, assert_array_equal
 import pandas as pd
 import pytest
 from scipy.optimize import check_grad
@@ -11,7 +11,7 @@ from sklearn.preprocessing import StandardScaler
 
 from sksurv.column import standardize
 from sksurv.datasets import load_breast_cancer
-from sksurv.linear_model.coxph import CoxPHSurvivalAnalysis, _CoxPHOptimizer
+from sksurv.linear_model.coxph import CoxPHSurvivalAnalysis, _CoxPHOptimizer, _TimeGroups
 from sksurv.preprocessing import OneHotEncoder
 
 
@@ -57,8 +57,81 @@ def assert_gradient_correctness(cph):
     assert err == pytest.approx(0.0, abs=1e-4)
 
 
-@pytest.fixture(params=["predict_cumulative_hazard_function", "predict_survival_function"])
-def rossi_predict_fn_result(request):
+def _reference_efron(x, event, time, w, shift=False, alpha=None):
+    """Unvectorized Efron loss, gradient, and Hessian used as a test oracle.
+
+    Mirrors the per-tie loop that the vectorized implementation replaced. With
+    ``shift=True`` the linear predictor is rescaled by its maximum, which keeps
+    ``exp(x @ w)`` finite for cases where the unscaled loop overflows.
+    """
+    order = np.argsort(time, kind="mergesort")[::-1]
+    x = x[order]
+    event = event[order].astype(bool)
+    time = time[order]
+    n_samples, n_features = x.shape
+
+    xw = x @ w
+    if shift:
+        xw = xw - xw.max()
+    exp_xw = np.exp(xw)
+
+    nll = 0.0
+    gradient = np.zeros(n_features)
+    hessian = np.zeros((n_features, n_features))
+
+    risk_set = 0.0
+    risk_set_x = np.zeros(n_features)
+    risk_set_xx = np.zeros((n_features, n_features))
+    k = 0
+    while k < n_samples:
+        ti = time[k]
+        n_events = 0
+        numerator_x = np.zeros(n_features)
+        numerator_eta = 0.0
+        risk_set_events = 0.0
+        risk_set_x_events = np.zeros(n_features)
+        risk_set_xx_events = np.zeros((n_features, n_features))
+        while k < n_samples and ti == time[k]:
+            xk = x[k]
+            xx = np.outer(xk, xk)
+            if event[k]:
+                numerator_x += xk
+                numerator_eta += xw[k]
+                risk_set_events += exp_xw[k]
+                risk_set_x_events += exp_xw[k] * xk
+                risk_set_xx_events += exp_xw[k] * xx
+                n_events += 1
+            else:
+                risk_set += exp_xw[k]
+                risk_set_x += exp_xw[k] * xk
+                risk_set_xx += exp_xw[k] * xx
+            k += 1
+
+        if n_events > 0:
+            numerator_x /= n_events
+            numerator_eta /= n_events
+            for _ in range(n_events):
+                risk_set += risk_set_events / n_events
+                risk_set_x += risk_set_x_events / n_events
+                risk_set_xx += risk_set_xx_events / n_events
+
+                z = risk_set_x / risk_set
+                nll += np.log(risk_set) - numerator_eta
+                gradient -= numerator_x - z
+                hessian += risk_set_xx / risk_set - np.outer(z, z)
+
+    nll /= n_samples
+    gradient /= n_samples
+    hessian /= n_samples
+    if alpha is not None:
+        nll += 0.5 * np.sum(alpha * np.square(w)) / n_samples
+        gradient += alpha * w / n_samples
+        hessian[np.diag_indices_from(hessian)] += alpha / n_samples
+    return nll, gradient, hessian
+
+
+@pytest.fixture()
+def rossie_data_true_unique_times():
     expected_x = np.array(
         [
             1,
@@ -112,7 +185,11 @@ def rossi_predict_fn_result(request):
             52,
         ]
     )
+    return expected_x
 
+
+@pytest.fixture(params=["predict_cumulative_hazard_function", "predict_survival_function"])
+def rossi_predict_fn_result(request, rossie_data_true_unique_times):
     if request.param == "predict_cumulative_hazard_function":
         expected_y = np.array(
             [
@@ -634,7 +711,7 @@ def rossi_predict_fn_result(request):
             ]
         )
 
-    return request.param, expected_x, expected_y
+    return request.param, rossie_data_true_unique_times, expected_y
 
 
 def assert_increasing(x):
@@ -691,16 +768,217 @@ class TestCoxPH:
         assert pytest.approx(658.7477, 1e-4) == rossi.x.shape[0] * actual_loss
 
     @staticmethod
-    def test_gradient_efron(rossi):
+    @pytest.mark.parametrize("ties", ["breslow", "efron"])
+    def test_overflow_rescaling(ties):
+        # linear predictors are around 800, so exp(x @ w) overflows without rescaling
+        x = np.array(
+            [
+                [1.0, 1.0],
+                [1.0, 1.01],
+                [0.99, 1.0],
+                [1.0, 0.99],
+                [1.005, 1.0],
+                [1.0, 0.995],
+            ]
+        )
+        event = np.array([True, True, False, True, True, False])
+        time = np.array([1.0, 1.0, 2.0, 2.0, 3.0, 3.0])
+        coefficients = np.array([400.0, 400.0])
+
+        cph = _CoxPHOptimizer(x, event, time, alpha=np.zeros(2), ties=ties)
+        assert np.isfinite(cph.nlog_likelihood(coefficients))
+        cph.update(coefficients)
+
+        assert np.all(np.isfinite(cph.gradient))
+        assert np.all(np.isfinite(cph.hessian))
+        assert np.any(cph.gradient != 0.0)
+        assert np.any(cph.hessian != 0.0)
+
+        if ties == "efron":
+            expected_nll, expected_gradient, expected_hessian = _reference_efron(
+                x, event, time, coefficients, shift=True
+            )
+            assert cph.nlog_likelihood(coefficients) == pytest.approx(expected_nll, rel=1e-12, abs=1e-12)
+            assert_allclose(cph.gradient, expected_gradient, rtol=1e-10, atol=1e-12)
+            assert_allclose(cph.hessian, expected_hessian, rtol=1e-10, atol=1e-12)
+
+    @staticmethod
+    def test_efron_underflow_rescaling():
+        # the linear predictor spread exceeds ~745, so the rescaled scores of
+        # the risk set at the larger time underflow to zero
+        x = np.array([[1.0, 0.0], [0.0, 1.0]])
+        event = np.array([True, True])
+        time = np.array([2.0, 1.0])
+        coefficients = np.array([700.0, -100.0])
+
+        cph = _CoxPHOptimizer(x, event, time, alpha=np.zeros(2), ties="efron")
+        expected_nll, expected_gradient, expected_hessian = _reference_efron(x, event, time, coefficients)
+
+        assert np.isfinite(cph.nlog_likelihood(coefficients))
+        cph.update(coefficients)
+        assert np.all(np.isfinite(cph.gradient))
+        assert np.all(np.isfinite(cph.hessian))
+
+        assert cph.nlog_likelihood(coefficients) == pytest.approx(expected_nll, rel=1e-12, abs=1e-12)
+        assert_allclose(cph.gradient, expected_gradient, rtol=1e-12, atol=1e-15)
+        assert_allclose(cph.hessian, expected_hessian, rtol=1e-10, atol=1e-12)
+
+    @staticmethod
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_efron_matches_reference_loop(seed):
+        rng = np.random.default_rng(seed)
+        n_samples, n_features = 40, 3
+        x = rng.standard_normal((n_samples, n_features))
+        time = rng.integers(1, 8, size=n_samples).astype(float)
+        event = rng.random(n_samples) < 0.6
+        event[0] = True
+        event[1] = False
+        coefficients = rng.standard_normal(n_features)
+
+        cph = _CoxPHOptimizer(x, event, time, alpha=np.zeros(n_features), ties="efron")
+        expected_nll, expected_gradient, expected_hessian = _reference_efron(x, event, time, coefficients)
+
+        assert cph.nlog_likelihood(coefficients) == pytest.approx(expected_nll, rel=1e-12, abs=1e-12)
+        cph.update(coefficients)
+        assert_allclose(cph.gradient, expected_gradient, rtol=1e-10, atol=1e-12)
+        assert_allclose(cph.hessian, expected_hessian, rtol=1e-10, atol=1e-12)
+
+    @staticmethod
+    def test_group_boundaries():
+        time = np.array([3.0, 2.0, 2.0, 1.0, 1.0, 1.0])
+        event = np.array([True, False, False, True, False, True])
+
+        groups = _TimeGroups.from_sorted_survival_data(time, event)
+
+        assert_array_equal(groups.group_starts, [0, 1, 3])
+        assert_array_equal(groups.group_sizes, [1, 2, 3])
+        assert_array_equal(groups.group_ends, [0, 2, 5])
+        assert_array_equal(groups.events_per_group, [1, 0, 2])
+        assert groups.events_per_group.dtype == np.intp
+
+        # single group containing both censored and event observations
+        groups = _TimeGroups.from_sorted_survival_data(np.full(3, 5.0), np.array([True, False, True]))
+        assert_array_equal(groups.group_starts, [0])
+        assert_array_equal(groups.group_sizes, [3])
+        assert_array_equal(groups.group_ends, [2])
+        assert_array_equal(groups.events_per_group, [2])
+
+    @staticmethod
+    @pytest.mark.parametrize("ties", ["breslow", "efron"])
+    def test_no_events(ties):
+        x = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+        event = np.zeros(3, dtype=bool)
+        time = np.array([3.0, 2.0, 1.0])
+        coefficients = np.array([0.3, -0.2])
+
+        cph = _CoxPHOptimizer(x, event, time, alpha=np.zeros(2), ties=ties)
+        assert cph.nlog_likelihood(coefficients) == 0.0
+        cph.update(coefficients)
+        assert_array_equal(cph.gradient, np.zeros(2))
+        assert_array_equal(cph.hessian, np.zeros((2, 2)))
+
+    @staticmethod
+    @pytest.mark.parametrize("ties", ["breslow", "efron"])
+    def test_gradient(rossi, ties):
         cph = _CoxPHOptimizer(
             rossi.x.to_numpy(dtype=float),
             rossi.y["arrest"],
             rossi.y["week"],
             alpha=np.zeros(rossi.x.shape[1]),
-            ties="efron",
+            ties=ties,
         )
 
         assert_gradient_correctness(cph)
+
+    @staticmethod
+    @pytest.mark.parametrize("ties", ["breslow", "efron"])
+    def test_hessian(rossi, ties):
+        from scipy.linalg import eigvalsh, issymmetric
+
+        cph = _CoxPHOptimizer(
+            rossi.x.to_numpy(dtype=float),
+            rossi.y["arrest"],
+            rossi.y["week"],
+            alpha=np.zeros(rossi.x.shape[1]),
+            ties=ties,
+        )
+
+        coef = np.random.default_rng(9).standard_normal(rossi.x.shape[1])
+        cph.update(coef)
+
+        assert issymmetric(cph.hessian, atol=1e-8, rtol=1e-6)
+
+        # check hessian is positive semidefinite
+        w = eigvalsh(cph.hessian)
+        assert np.all(w >= np.finfo(w.dtype).eps)
+
+    @staticmethod
+    @pytest.mark.parametrize("ties,alpha", [("breslow", 0.0), ("efron", 0.0), ("breslow", 0.123), ("efron", 0.333)])
+    def test_gradient_hessian_exact_without_ties(ties, alpha):
+        time = np.array([5, 8, 7, 12, 13], dtype=float)
+        event = np.array([True, False, True, True, False], dtype=bool)
+        x = np.array([[1.0, -1], [0.5, 1], [-1.0, 1], [0.5, 0.5], [1.5, -2]], dtype=float)
+        w = np.array([-1 / 2, 3 / 4], dtype=float)
+        n_samples = 5
+        w_sq_norm = 13 / 16
+
+        # indices for risk sets for times with event
+        r_idx = ([0, 2, 1, 3, 4], [2, 1, 3, 4], [3, 4])
+
+        xw = np.array([-5 / 4, 1 / 2, 5 / 4, 1 / 8, -9 / 4])
+        riskset = np.array(
+            [
+                np.exp(xw[r_idx[0]]).sum(),
+                1.0,
+                np.exp(xw[r_idx[1]]).sum(),
+                np.exp(xw[r_idx[2]]).sum(),
+                1.0,
+            ]
+        )
+        riskset_x = np.vstack(
+            [
+                (np.exp(xw[r_idx[0]])[np.newaxis, :] @ x[r_idx[0], :]),
+                [[0.0, 0.0]],
+                (np.exp(xw[r_idx[1]])[np.newaxis, :] @ x[r_idx[1], :]),
+                (np.exp(xw[r_idx[2]])[np.newaxis, :] @ x[r_idx[2], :]),
+                [[0.0, 0.0]],
+            ]
+        )
+        x_sq = np.square(x)
+
+        expected_nll = ((np.log(riskset).sum() - xw[event].sum()) + 0.5 * alpha * w_sq_norm) / n_samples
+        expected_grad = np.array(
+            [
+                ((riskset_x[:, 0] / riskset).sum() - x[event, 0].sum()),
+                ((riskset_x[:, 1] / riskset).sum() - x[event, 1].sum()),
+            ]
+        )
+        expected_grad += alpha * w
+        expected_grad /= n_samples
+
+        expected_hess = np.zeros((2, 2), dtype=float)
+        for i, idx in zip([0, 2, 3], r_idx, strict=True):
+            expected_hess[0, 0] += ((np.exp(xw[idx]) * x_sq[idx, 0]).sum() / riskset[i]).sum()
+            expected_hess[0, 0] -= np.square(riskset_x[i, 0] / riskset[i])
+
+            expected_hess[1, 1] += ((np.exp(xw[idx]) * x_sq[idx, 1]).sum() / riskset[i]).sum()
+            expected_hess[1, 1] -= np.square(riskset_x[i, 1] / riskset[i])
+
+            expected_hess[0, 1] += ((np.exp(xw[idx]) * x[idx, 0] * x[idx, 1]).sum() / riskset[i]).sum()
+            expected_hess[0, 1] -= riskset_x[i, 0] * riskset_x[i, 1] / np.square(riskset[i])
+
+        expected_hess[1, 0] = expected_hess[0, 1]
+        expected_hess[np.diag_indices_from(expected_hess)] += alpha
+        expected_hess /= n_samples
+
+        cph = _CoxPHOptimizer(x, event, time, alpha=np.array(alpha), ties=ties)
+
+        nll = cph.nlog_likelihood(w)
+        cph.update(w)
+
+        assert nll == pytest.approx(expected_nll)
+        assert_array_almost_equal(cph.gradient, expected_grad)
+        assert_array_almost_equal(cph.hessian, expected_hess)
 
     @staticmethod
     def test_fit_efron(rossi, coef_rossi_coxph_efron):
@@ -988,64 +1266,11 @@ class TestCoxPH:
             cph.fit(rossi.x.to_numpy(), rossi.y)
 
     @staticmethod
-    def test_cum_baseline_hazard(rossi):
+    def test_cum_baseline_hazard(rossi, rossie_data_true_unique_times):
         cph = CoxPHSurvivalAnalysis()
         cph.fit(rossi.x.to_numpy(), rossi.y)
 
-        expected_x = np.array(
-            [
-                1,
-                2,
-                3,
-                4,
-                5,
-                6,
-                7,
-                8,
-                9,
-                10,
-                11,
-                12,
-                13,
-                14,
-                15,
-                16,
-                17,
-                18,
-                19,
-                20,
-                21,
-                22,
-                23,
-                24,
-                25,
-                26,
-                27,
-                28,
-                30,
-                31,
-                32,
-                33,
-                34,
-                35,
-                36,
-                37,
-                38,
-                39,
-                40,
-                42,
-                43,
-                44,
-                45,
-                46,
-                47,
-                48,
-                49,
-                50,
-                52,
-            ]
-        )
-        assert_array_almost_equal(cph.cum_baseline_hazard_.x, expected_x)
+        assert_array_almost_equal(cph.cum_baseline_hazard_.x, rossie_data_true_unique_times)
 
         expected_y = np.array(
             [
@@ -1101,7 +1326,7 @@ class TestCoxPH:
             ]
         )
 
-        actual_y = [cph.cum_baseline_hazard_(v) for v in expected_x]
+        actual_y = [cph.cum_baseline_hazard_(v) for v in rossie_data_true_unique_times]
         assert_increasing(actual_y)
         assert_array_almost_equal(actual_y, expected_y)
 

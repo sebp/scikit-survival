@@ -15,6 +15,7 @@ Implementation of Cox's proportional hazards model.
 """
 
 import numbers
+from typing import NamedTuple
 import warnings
 
 import numpy as np
@@ -32,6 +33,152 @@ from ..nonparametric import _compute_counts
 from ..util import _argsort_descending, check_array_survival
 
 __all__ = ["CoxPHSurvivalAnalysis"]
+
+
+class _TimeGroups(NamedTuple):
+    """Index arrays describing the groups of samples sharing a unique time.
+
+    The grouping only depends on the times, which must be sorted in
+    descending order; the event counts in `events_per_group` are derived
+    from the event indicator passed alongside the times.
+
+    Attributes
+    ----------
+    group_starts : ndarray, shape=(n_groups,)
+        Index of the first sample of each unique-time group.
+
+    group_sizes : ndarray, shape=(n_groups,)
+        Number of samples per group.
+
+    group_ends : ndarray, shape=(n_groups,)
+        Index of the last sample of each group.
+
+    events_per_group : ndarray, shape=(n_groups,), dtype=np.intp
+        Number of events per group.
+    """
+
+    group_starts: np.ndarray
+    group_sizes: np.ndarray
+    group_ends: np.ndarray
+    events_per_group: np.ndarray
+
+    @classmethod
+    def from_sorted_survival_data(cls, time, event):
+        """Derive the group boundaries and event counts from survival data sorted in descending time order.
+
+        Parameters
+        ----------
+        time : ndarray, shape=(n_samples,)
+            Event/censoring times, sorted in descending order.
+
+        event : ndarray, shape=(n_samples,)
+            Boolean event indicator, sorted with `time`.
+
+        Returns
+        -------
+        _TimeGroups
+            The group boundaries and event counts; see `_TimeGroups`.
+        """
+        n_samples = time.shape[0]
+        starts_new_group = np.empty(n_samples, dtype=bool)
+        starts_new_group[0] = True
+        starts_new_group[1:] = time[1:] != time[:-1]
+        group_starts = np.flatnonzero(starts_new_group)
+        group_sizes = np.diff(group_starts, append=n_samples)
+        group_ends = group_starts + group_sizes - 1
+        events_per_group = np.add.reduceat(event, group_starts, dtype=np.intp)
+        return cls(group_starts, group_sizes, group_ends, events_per_group)
+
+
+class _EfronTies(NamedTuple):
+    """Index arrays shared by the Efron loss, gradient, and Hessian.
+
+    Attributes
+    ----------
+    group_starts : ndarray, shape=(n_groups,)
+        Index of the first sample of each unique-time group.
+
+    group_sizes : ndarray, shape=(n_groups,)
+        Number of samples per group.
+
+    group_ends : ndarray, shape=(n_groups,)
+        Index of the last sample of each group.
+
+    group_has_events : ndarray, shape=(n_groups,)
+        Boolean mask of groups that contain at least one event.
+
+    ``n_event_groups`` is the number of groups containing at least one event.
+
+    tie_counts : ndarray, shape=(n_event_groups,)
+        Number of events of each group that contains events.
+
+    event_block_starts : ndarray, shape=(n_event_groups,)
+        Index of the first event term of each group in the concatenated list
+        of event terms.
+
+    efron_fraction : ndarray, shape=(n_total_events,)
+        ``rank / tie_count`` where rank is the zero-based position of an event
+        term within its tied group.
+    """
+
+    group_starts: np.ndarray
+    group_sizes: np.ndarray
+    group_ends: np.ndarray
+    group_has_events: np.ndarray
+    tie_counts: np.ndarray
+    event_block_starts: np.ndarray
+    efron_fraction: np.ndarray
+
+    @classmethod
+    def from_sorted_survival_data(cls, time, event):
+        """Derive the index arrays from survival data sorted in descending time order.
+
+        Parameters
+        ----------
+        time : ndarray, shape=(n_samples,)
+            Event/censoring times, sorted in descending order.
+
+        event : ndarray, shape=(n_samples,)
+            Boolean event indicator, sorted with `time`.
+
+        Returns
+        -------
+        _EfronTies
+            The index arrays needed to expand Efron's tied-event terms.
+        """
+        groups = _TimeGroups.from_sorted_survival_data(time, event)
+        group_has_events = groups.events_per_group > 0
+        tie_counts = groups.events_per_group[group_has_events]
+        block_starts = np.cumsum(tie_counts) - tie_counts  # exclusive prefix sum: start offset of each block
+        group_of_event = np.repeat(
+            np.arange(tie_counts.size), tie_counts
+        )  # index of the tie-group each event belongs to
+        tie_rank = np.arange(tie_counts.sum()) - block_starts[group_of_event]
+        efron_fraction = tie_rank / tie_counts[group_of_event]
+        return cls(
+            group_starts=groups.group_starts,
+            group_sizes=groups.group_sizes,
+            group_ends=groups.group_ends,
+            group_has_events=group_has_events,
+            tie_counts=tie_counts,
+            event_block_starts=block_starts,
+            efron_fraction=efron_fraction,
+        )
+
+
+def _rescaled_risk_scores(linear_predictor):
+    """Return ``exp(linear_predictor)`` shifted by its maximum.
+
+    The global shift prevents overflow when linear predictors are large. It is
+    only used in ratios, where the shift cancels exactly; logarithms are formed
+    from `linear_predictor` directly instead. Scores that underflow to zero are
+    floored at the smallest positive normal float, so a risk set whose members
+    all underflow cannot produce a division by zero. The flooring only affects
+    weights that are below floating-point precision anyway.
+    """
+    shifted = linear_predictor - linear_predictor.max()
+    risk_scores = np.exp(shifted)
+    return np.maximum(risk_scores, np.finfo(risk_scores.dtype).tiny)
 
 
 class BreslowEstimator:
@@ -170,11 +317,24 @@ class _CoxPHOptimizer:
         # sort descending
         o = _argsort_descending(time)
         self.x = X[o, :]
-        self.event = event[o]
+        self.event = event[o].astype(bool)
         self.time = time[o]
         self.alpha = alpha
         self.no_alpha = np.all(self.alpha < np.finfo(self.alpha.dtype).eps)
         self._is_breslow = ties == "breslow"
+        if self._is_breslow:
+            groups = _TimeGroups.from_sorted_survival_data(self.time, self.event)
+            self._group_sizes = groups.group_sizes
+            self._group_ends = groups.group_ends
+            self._events_per_group = groups.events_per_group
+        else:
+            self._ties = _EfronTies.from_sorted_survival_data(self.time, self.event)
+
+    def _linear_predictor(self, w, offset=0):
+        linear_predictor = offset + np.dot(self.x, w)
+        if not np.isfinite(linear_predictor).all():  # pragma: no cover
+            raise ValueError("linear predictor contains non-finite values")
+        return linear_predictor
 
     def nlog_likelihood(self, w):
         """
@@ -190,122 +350,185 @@ class _CoxPHOptimizer:
         float
             Average negative partial log-likelihood.
         """
-        time = self.time
         n_samples = self.x.shape[0]
-        breslow = self._is_breslow
-        xw = np.dot(self.x, w)
+        linear_predictor = self._linear_predictor(w)
 
-        loss = 0
-        risk_set = 0
-        k = 0
-        while k < n_samples:
-            ti = time[k]
-            numerator = 0
-            n_events = 0
-            risk_set2 = 0
-            while k < n_samples and ti == time[k]:
-                if self.event[k]:
-                    numerator += xw[k]
-                    risk_set2 += np.exp(xw[k])
-                    n_events += 1
-                else:
-                    risk_set += np.exp(xw[k])
-                k += 1
-
-            if n_events > 0:
-                if breslow:
-                    risk_set += risk_set2
-                    loss -= (numerator - n_events * np.log(risk_set)) / n_samples
-                else:
-                    numerator /= n_events
-                    for _ in range(n_events):
-                        risk_set += risk_set2 / n_events
-                        loss -= (numerator - np.log(risk_set)) / n_samples
+        if self._is_breslow:
+            loss = self._nll_breslow(linear_predictor)
+        else:
+            loss = self._nll_efron(linear_predictor)
 
         # add regularization term to log-likelihood
         return loss + np.sum(self.alpha * np.square(w)) / (2.0 * n_samples)
 
+    def _nll_breslow(self, linear_predictor):
+        n_samples = linear_predictor.shape[0]
+
+        # Running log-sum-exp of linear predictor at each unique time.
+        # The risk set at a unique time is the prefix of descending-time samples.
+        log_risk_set = np.logaddexp.accumulate(linear_predictor)[self._group_ends]
+
+        group_has_events = self._events_per_group > 0
+        loss = np.sum(self._events_per_group[group_has_events] * log_risk_set[group_has_events]) / n_samples
+        loss -= np.sum(linear_predictor[self.event]) / n_samples
+
+        return loss
+
+    def _nll_efron(self, linear_predictor):
+        n_samples = linear_predictor.shape[0]
+        ties = self._ties
+        group_has_events = ties.group_has_events
+
+        # log S_t: running log-sum-exp of linear predictor at each unique time.
+        # The risk set at a unique time is the prefix of descending-time samples.
+        log_risk_set = np.logaddexp.accumulate(linear_predictor)[ties.group_ends]
+        # log D_t: log-sum-exp of linear predictor over the tied events of each unique-time group,
+        # `-inf` for groups without events, filtered below.
+        log_tied_event_risk = np.logaddexp.reduceat(np.where(self.event, linear_predictor, -np.inf), ties.group_starts)
+
+        # r_t = D_t / S_t: D_t <= S_t, so the ratio is at most 1 up to rounding
+        # clip to guard against slight numerical differences in `accumulate` vs `reduceat` above,
+        # so that the `log1p` argument stays in `(-1, 0]`.
+        tied_event_risk_set_share = np.exp(
+            np.clip(
+                log_tied_event_risk[group_has_events] - log_risk_set[group_has_events],
+                -np.inf,
+                0.0,
+            )
+        )
+
+        # d_t * log S_t + Σ_{k=0}^{d_t-1} log(1 - (k/d_t) * r_t)
+        # equivalent to log ∏_{k=0}^{d_t-1}(S_t - (k/d_t) * D_t)
+        log_denominator = np.repeat(log_risk_set[group_has_events], ties.tie_counts)
+        log_denominator += np.log1p(-ties.efron_fraction * np.repeat(tied_event_risk_set_share, ties.tie_counts))
+
+        return (log_denominator.sum() - linear_predictor[self.event].sum()) / n_samples
+
     def update(self, w, offset=0):
         """Compute gradient and Hessian matrix with respect to `w`."""
-        time = self.time
+
+        # inputs are sorted by time in descending order
         x = self.x
-        breslow = self._is_breslow
-        exp_xw = np.exp(offset + np.dot(x, w))
-        n_samples, n_features = x.shape
+        linear_predictor = self._linear_predictor(w, offset)
 
-        gradient = np.zeros((1, n_features), dtype=w.dtype)
-        hessian = np.zeros((n_features, n_features), dtype=w.dtype)
-
-        inv_n_samples = 1.0 / n_samples
-        risk_set = 0
-        risk_set_x = np.zeros((1, n_features), dtype=w.dtype)
-        risk_set_xx = np.zeros((n_features, n_features), dtype=w.dtype)
-        k = 0
-        # iterate time in descending order
-        while k < n_samples:
-            ti = time[k]
-            n_events = 0
-            numerator = 0
-            risk_set2 = 0
-            risk_set_x2 = np.zeros_like(risk_set_x)
-            risk_set_xx2 = np.zeros_like(risk_set_xx)
-            while k < n_samples and ti == time[k]:
-                # preserve 2D shape of row vector
-                xk = x[k : k + 1]
-
-                # outer product
-                xx = np.dot(xk.T, xk)
-
-                if self.event[k]:
-                    numerator += xk
-                    risk_set2 += exp_xw[k]
-                    risk_set_x2 += exp_xw[k] * xk
-                    risk_set_xx2 += exp_xw[k] * xx
-                    n_events += 1
-                else:
-                    risk_set += exp_xw[k]
-                    risk_set_x += exp_xw[k] * xk
-                    risk_set_xx += exp_xw[k] * xx
-                k += 1
-
-            if n_events > 0:
-                if breslow:
-                    risk_set += risk_set2
-                    risk_set_x += risk_set_x2
-                    risk_set_xx += risk_set_xx2
-
-                    z = risk_set_x / risk_set
-                    gradient -= (numerator - n_events * z) * inv_n_samples
-
-                    a = risk_set_xx / risk_set
-                    # outer product
-                    b = np.dot(z.T, z)
-
-                    hessian += n_events * (a - b) * inv_n_samples
-                else:
-                    numerator /= n_events
-                    for _ in range(n_events):
-                        risk_set += risk_set2 / n_events
-                        risk_set_x += risk_set_x2 / n_events
-                        risk_set_xx += risk_set_xx2 / n_events
-
-                        z = risk_set_x / risk_set
-                        gradient -= (numerator - z) * inv_n_samples
-
-                        a = risk_set_xx / risk_set
-                        # outer product
-                        b = np.dot(z.T, z)
-
-                        hessian += (a - b) * inv_n_samples
+        if self._is_breslow:
+            gradient, hessian = self._update_breslow(x, linear_predictor)
+        else:
+            gradient, hessian = self._update_efron(x, linear_predictor)
 
         if not self.no_alpha:
+            inv_n_samples = 1.0 / x.shape[0]
             gradient += self.alpha * inv_n_samples * w
+            hessian[np.diag_indices_from(hessian)] += self.alpha * inv_n_samples
 
-            diag_idx = np.diag_indices(n_features)
-            hessian[diag_idx] += self.alpha * inv_n_samples
-
-        self.gradient = gradient.ravel()
+        self.gradient = gradient
         self.hessian = hessian
+
+    def _update_breslow(self, x, linear_predictor):
+        n_samples = x.shape[0]
+        inv_n_samples = 1.0 / n_samples
+
+        risk_scores = _rescaled_risk_scores(linear_predictor)
+        group_sizes = self._group_sizes
+        group_ends = self._group_ends
+        events_per_group = self._events_per_group
+
+        risk_set_sum = np.cumsum(risk_scores)[group_ends]
+        risk_scores_x = risk_scores[:, np.newaxis] * x
+        risk_set_x_sum = np.cumsum(risk_scores_x, axis=0)[group_ends]
+
+        # swap order of sums such that each subject j collects a weight
+        # cumulative_weight_j = Σ_{i : t_i ≤ t_j} events_per_group_i / [Σ_{k : t_k ≥ t_i} exp(x_k * w)]
+        group_has_events = events_per_group > 0
+        event_to_risk_ratio = np.zeros_like(risk_set_sum)
+        event_to_risk_ratio[group_has_events] = events_per_group[group_has_events] / risk_set_sum[group_has_events]
+        # cumulative sum ordered by ascending time
+        cumulative_weight_by_group = np.cumsum(event_to_risk_ratio[::-1])[::-1]
+        # expand to match number of samples
+        cumulative_weight = np.repeat(cumulative_weight_by_group, group_sizes)
+        weighted_risk_scores = risk_scores * cumulative_weight
+
+        gradient = (x.T @ weighted_risk_scores - x[self.event].sum(axis=0)) * inv_n_samples
+
+        hessian = (x * weighted_risk_scores[:, np.newaxis]).T @ x
+        risk_set_mean_x = risk_set_x_sum[group_has_events] / risk_set_sum[group_has_events, np.newaxis]
+        risk_set_mean_x *= np.sqrt(events_per_group[group_has_events])[:, np.newaxis]
+        hessian = (hessian - risk_set_mean_x.T @ risk_set_mean_x) * inv_n_samples
+
+        return gradient, hessian
+
+    def _update_efron(self, x, linear_predictor):
+        n_samples = x.shape[0]
+        inv_n_samples = 1.0 / n_samples
+        ties = self._ties
+        group_has_events = ties.group_has_events
+        tie_counts = ties.tie_counts
+
+        risk_scores = _rescaled_risk_scores(linear_predictor)
+        efron_fraction = ties.efron_fraction.astype(risk_scores.dtype, copy=False)
+
+        # S_t: running sum of risk scores at each unique time
+        # Σ_{k : t_k ≥ t} exp(x_k * w)
+        risk_set_sum = np.cumsum(risk_scores)[ties.group_ends]
+        risk_scores_x = risk_scores[:, np.newaxis] * x
+        # Sx_t = Σ_{k : t_k ≥ t} exp(x_k * w) * x_k
+        risk_set_x_sum = np.cumsum(risk_scores_x, axis=0)[ties.group_ends]
+        risk_scores_events = risk_scores[self.event]
+        risk_scores_x_events = risk_scores_x[self.event]
+        # D_t: sum of risk scores of the events occurring at unique time t
+        # (one value per group with at least one event)
+        tied_event_risk_sum = np.add.reduceat(risk_scores_events, ties.event_block_starts)
+        # Dx_t = Σ_{k : t_k = t ∧ δ_k = 1} exp(x_k * w) * x_k
+        tied_event_risk_x_sum = np.add.reduceat(risk_scores_x_events, ties.event_block_starts, axis=0)
+
+        # w_{t,j} = S_t - (j / d_t) * D_t: j-th term of denominator of Efron's partial likelihood
+        # j = 0, …, d_t - 1
+        efron_denominator = np.repeat(risk_set_sum[group_has_events], tie_counts)
+        efron_denominator -= efron_fraction * np.repeat(tied_event_risk_sum, tie_counts)
+
+        # sum over values within each event group:
+        # Σ_j 1/w_{t,j} and Σ_j (j/d_t)/w_{t,j}
+        sum_inverse_denominator = np.add.reduceat(1.0 / efron_denominator, ties.event_block_starts)
+        sum_fraction_over_denominator = np.add.reduceat(efron_fraction / efron_denominator, ties.event_block_starts)
+
+        event_covariates = x[self.event]
+        # for each event time t:
+        # Σ_{j=0}^{d_t-1} (1 / w_{t,j}) * Sx_t - Σ_{j=0}^{d_t-1} (1 / w_{t,j}) * (j / d_t) * Dx_t
+        gradient_term_by_event_group = (
+            sum_inverse_denominator[:, np.newaxis] * risk_set_x_sum[group_has_events]
+            - sum_fraction_over_denominator[:, np.newaxis] * tied_event_risk_x_sum
+        )
+        gradient = (gradient_term_by_event_group.sum(axis=0) - event_covariates.sum(axis=0)) * inv_n_samples
+
+        # for the j-th Efron fractional sub-term of event-time group t:
+        # M_{t,j} = (1 / w_{t,j}) * Sx_t - (1 / w_{t,j}) * (j / d_t) * Dx_t
+        mean_covariate_by_event_term = np.repeat(risk_set_x_sum[group_has_events], tie_counts, axis=0)
+        mean_covariate_by_event_term -= efron_fraction[:, np.newaxis] * np.repeat(
+            tied_event_risk_x_sum, tie_counts, axis=0
+        )
+        mean_covariate_by_event_term /= efron_denominator[:, np.newaxis]
+        # sum over event-time/sub-term rows, result at entry [p,q] = Σ_t Σ_{j=0}^{d_t-1} [M_{t,j,p} * M_{t,j,q}]
+        mean_covariate_outer_sum = mean_covariate_by_event_term.T @ mean_covariate_by_event_term
+
+        # term for risk-set sum with entry [p,q]
+        # = Σ_t Σ_{j=0}^{d_t-1} Σ_{k : t_k ≥ t} (1 / w_{t,j}) * exp(x_k * w) * x_{k,p} * x_{k,q}
+        inverse_denominator_by_group = np.zeros_like(risk_set_sum)
+        inverse_denominator_by_group[group_has_events] = sum_inverse_denominator
+        cumulative_inverse_denominator_by_group = np.cumsum(inverse_denominator_by_group[::-1])[::-1]
+        inverse_denominator_weight = np.repeat(cumulative_inverse_denominator_by_group, ties.group_sizes)
+        hessian_risk_set_term = (x * (risk_scores * inverse_denominator_weight)[:, np.newaxis]).T @ x
+
+        # term for tied-event sum with entry [p,q]
+        # = Σ_t Σ_{j=0}^{d_t-1} Σ_{k : t_k = t ∧ δ_k = 1}
+        #   (1 / w_{t,j}) * (j / d_t) * exp(x_k * w) * x_{k,p} * x_{k,q}
+        fraction_weight_by_event = np.repeat(sum_fraction_over_denominator, tie_counts)
+        hessian_event_term = (
+            event_covariates * (risk_scores_events * fraction_weight_by_event)[:, np.newaxis]
+        ).T @ event_covariates
+
+        hessian = (hessian_risk_set_term - hessian_event_term - mean_covariate_outer_sum) * inv_n_samples
+
+        return gradient, hessian
 
 
 class _VerboseReporter:
